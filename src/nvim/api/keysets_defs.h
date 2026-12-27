@@ -298,6 +298,7 @@ typedef struct {
   Boolean update;
   String url;
   String font;
+  Float fontsize;
 } Dict(highlight);
 
 typedef struct {

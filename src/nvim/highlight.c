@@ -149,7 +149,7 @@ int hl_get_syn_attr(int ns_id, int idx, HlAttrs at_en)
   if (at_en.cterm_fg_color != 0 || at_en.cterm_bg_color != 0
       || at_en.rgb_fg_color != -1 || at_en.rgb_bg_color != -1
       || at_en.rgb_sp_color != -1 || at_en.cterm_ae_attr != 0
-      || at_en.rgb_ae_attr != 0 || at_en.font >= 0 || ns_id != 0) {
+      || at_en.rgb_ae_attr != 0 || at_en.font >= 0 || at_en.fontsize != -1 || ns_id != 0) {
     return get_attr_entry((HlEntry){ .attr = at_en, .kind = kHlSyntax,
                                      .id1 = idx, .id2 = ns_id });
   }
@@ -700,12 +700,12 @@ int hl_combine_attr(int char_attr, int prim_attr)
     new_en.font = prim_aep.font;
   }
 
-  if ((new_en.url == -1) && (prim_aep.url >= 0)) {
-    new_en.url = prim_aep.url;
+  if (prim_aep.fontsize != -1) {
+    new_en.fontsize = prim_aep.fontsize;
   }
 
-  if (prim_aep.font >= 0) {
-    new_en.font = prim_aep.font;
+  if ((new_en.url == -1) && (prim_aep.url >= 0)) {
+    new_en.url = prim_aep.url;
   }
 
   id = get_attr_entry((HlEntry){ .attr = new_en, .kind = kHlCombine,
@@ -961,8 +961,8 @@ Dict hl_get_attr_by_id(Integer attr_id, Boolean rgb, Arena *arena, Error *err)
 void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short_keys)
 {
   hl_attrs = hl_attrs ? hl_attrs : hl;
-  assert(hl->capacity >= HLATTRS_DICT_SIZE);  // at most 24 items
-  assert(hl_attrs->capacity >= HLATTRS_DICT_SIZE);  // at most 24 items
+  assert(hl->capacity >= HLATTRS_DICT_SIZE);  // at most 25 items
+  assert(hl_attrs->capacity >= HLATTRS_DICT_SIZE);  // at most 25 items
   int mask = use_rgb ? ae.rgb_ae_attr : ae.cterm_ae_attr;
 
   if (mask & HL_INVERSE) {
@@ -1069,6 +1069,10 @@ void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short
   if (ae.hl_blend > -1 && (use_rgb || !short_keys)) {
     PUT_C(*hl, "blend", INTEGER_OBJ(ae.hl_blend));
   }
+
+  if (ae.fontsize != -1) {
+    PUT_C(*hl, "fontsize", FLOAT_OBJ(ae.fontsize));
+  }
 }
 
 HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs *base, Error *err)
@@ -1084,6 +1088,7 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
   int32_t mask = base ? base->rgb_ae_attr : 0;
   int32_t cterm_mask = base ? base->cterm_ae_attr : 0;
   int32_t font = base ? base->font : -1;
+  double fontsize = base ? base->fontsize : -1;
   bool cterm_mask_provided = false;
 
 #define CHECK_FLAG_WITH_KEY(d, m, name, extra, flag) \
@@ -1249,6 +1254,10 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
     font = (str.size > 0 && STRICMP(str.data, "NONE") != 0) ? hl_add_font_idx(str.data) : -1;
   }
   hlattrs.font = font;
+  if (HAS_KEY_X(dict, fontsize)) {
+    fontsize = dict->fontsize;
+  }
+  hlattrs.fontsize = fontsize;
 
   return hlattrs;
 #undef HAS_KEY_X

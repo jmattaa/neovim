@@ -856,7 +856,7 @@ static bool attrs_differ(TUIData *tui, int id1, int id2, bool rgb)
   if (a1.url != a2.url) {
     return true;
   }
-  if (a1.font != a2.font) {
+  if (a1.font != a2.font || a1.fontsize != a2.fontsize) {
     return true;
   }
 
@@ -1085,10 +1085,8 @@ static void print_cell(TUIData *tui, char *buf, sattr_T attr)
   }
   update_attrs(tui, attr);
   HlAttrs attrs = kv_A(tui->attrs, (size_t)attr);
-  const char *font = hl_get_font(attrs.font);
-  const char *kitty_size_prefix = "kitty-size:";
-  if (tui->kitty_text_sizing && font != NULL && STARTS_WITH(font, kitty_size_prefix)) {
-    out_printf(tui, 128, "\x1b]66;%s;", font + strlen(kitty_size_prefix));
+  if (tui->kitty_text_sizing && attrs.fontsize != -1) {
+    out_printf(tui, 128, "\x1b]66;%f;", attrs.fontsize);
     out(tui, buf, strlen(buf));
     out(tui, S_LEN("\a"));
   } else {

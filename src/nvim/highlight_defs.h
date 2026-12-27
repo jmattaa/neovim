@@ -46,6 +46,7 @@ typedef struct {
   int32_t hl_blend;
   int32_t url;
   int32_t font;
+  double fontsize;
 } HlAttrs;
 
 #define HLATTRS_INIT (HlAttrs) { \
@@ -59,6 +60,7 @@ typedef struct {
   .hl_blend = -1, \
   .url = -1, \
   .font = -1, \
+  .fontsize = -1, \
 }
 
 /// Values for index in highlight_attr[].
@@ -181,4 +183,4 @@ typedef struct {
 #define COLOR_ITEM_INITIALIZER { .attr_id = -1, .link_id = -1, .version = -1, \
                                  .is_default = false, .link_global = false }
 
-enum { HLATTRS_DICT_SIZE = 24, };
+enum { HLATTRS_DICT_SIZE = 25, };
