@@ -32,11 +32,11 @@
 #include "nvim/ex_eval.h"
 #include "nvim/ex_eval_defs.h"
 #include "nvim/garray.h"
-#include "nvim/getchar.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/hashtab.h"
 #include "nvim/hashtab_defs.h"
+#include "nvim/input.h"
 #include "nvim/lua/executor.h"
 #include "nvim/macros_defs.h"
 #include "nvim/map_defs.h"
@@ -178,9 +178,8 @@ char *estack_sfile(estack_arg_T which)
         const sctx_T *const def_ctx = (entry->es_type == ETYPE_UFUNC
                                        ? &entry->es_info.ufunc->uf_script_ctx
                                        : &entry->es_info.aucmd->script_ctx);
-        return def_ctx->sc_sid > 0
-               ? xstrdup((SCRIPT_ITEM(def_ctx->sc_sid)->sn_name))
-               : NULL;
+        const char *const name = def_ctx->sc_sid > 0 ? SCRIPT_ITEM(def_ctx->sc_sid)->sn_name : NULL;
+        return name != NULL ? xstrdup(name) : NULL;
       } else if (entry->es_type == ETYPE_SCRIPT) {
         return xstrdup(entry->es_name);
       }
@@ -216,6 +215,9 @@ char *estack_sfile(estack_arg_T which)
 
       size_t len = es_name.size + type_name.size + 26;
       ga_grow(&ga, (int)len);
+      if (ga.ga_len > 0) {
+        GA_CONCAT_LITERAL(&ga, "..");  // Between named entries, see event_call().
+      }
       ga_concat_len(&ga, type_name.data, type_name.size);
       ga_concat_len(&ga, es_name.data, es_name.size);
       // For the bottom entry of <sfile>: do not add the line number, it is used in
@@ -224,9 +226,6 @@ char *estack_sfile(estack_arg_T which)
         ga.ga_len += (int)vim_snprintf_safelen((char *)ga.ga_data + ga.ga_len,
                                                (size_t)(ga.ga_maxlen - ga.ga_len),
                                                "[%" PRIdLINENR "]", lnum);
-      }
-      if (idx != exestack.ga_len - 1) {
-        GA_CONCAT_LITERAL(&ga, "..");
       }
     }
   }
@@ -823,7 +822,7 @@ static bool path_is_after(char *buf, size_t buflen)
 {
   // NOTE: we only consider dirs exactly matching "after" to be an AFTER dir.
   // vim8 considers all dirs like "foo/bar_after", "Xafter" etc, as an
-  // "after" dir in SOME codepaths not not in ALL codepaths.
+  // "after" dir in SOME codepaths not in ALL codepaths.
   return buflen >= 5
          && (!(buflen >= 6) || vim_ispathsep(buf[buflen - 6]))
          && strcmp(buf + buflen - 5, "after") == 0;
@@ -1102,7 +1101,7 @@ static int add_pack_dir_to_rtp(char *fname, bool is_pack)
       if (rtp_ffname == NULL) {
         goto theend;
       }
-      if (path_fnamencmp(rtp_ffname, ffname, fname_len) == 0) {
+      if (path_cmp(p_fic, rtp_ffname, ffname, fname_len) == 0) {
         // Insert "ffname" after this entry (and comma).
         insp = entry;
       }
@@ -1183,7 +1182,7 @@ static int add_pack_dir_to_rtp(char *fname, bool is_pack)
   }
 
   bool was_valid = runtime_search_path_valid;
-  set_option_value_give_err(kOptRuntimepath, STRING_OPTVAL(new_rtp), 0);
+  set_option_value_give_err(kOptRuntimepath, STRING_OBJ(new_rtp), 0);
 
   assert(!runtime_search_path_valid);
   // If this is the result of "packadd opt_pack", rebuilding runtime_search_pat
@@ -1283,7 +1282,7 @@ static void add_pack_plugins(bool opt, int num_fnames, char **fnames, bool all, 
       const char *p = p_rtp;
       while (*p != NUL) {
         copy_option_part((char **)&p, buf, MAXPATHL, ",");
-        if (path_fnamecmp(buf, fnames[i]) == 0) {
+        if (path_equal(buf, fnames[i], kPathCmpLiteral)) {
           found = true;
           break;
         }
@@ -2233,7 +2232,11 @@ static int do_source_ext(char *const fname, const bool check_other, const int is
 
   if (str == NULL) {
     // Apply SourceCmd autocommands, they should get the file and source it.
-    if (has_autocmd(EVENT_SOURCECMD, fname_exp, NULL)
+    // When sourcing a file "fname_exp" was made a full path name by
+    // fix_fname() above, avoid expanding it again.
+    if ((fname == NULL
+         ? has_autocmd(EVENT_SOURCECMD, fname_exp, NULL)
+         : has_autocmd_fullname(EVENT_SOURCECMD, fname_exp, NULL))
         && apply_autocmds(EVENT_SOURCECMD, fname_exp, fname_exp,
                           false, curbuf)) {
       retval = aborting() ? FAIL : OK;
@@ -2347,9 +2350,10 @@ static int do_source_ext(char *const fname, const bool check_other, const int is
   // Sourcing a string doesn't allocate a script item immediately.
   assert((si != NULL) == (str == NULL));
 
-  // Don't change sc_sid to SID_STR when sourcing a string from a Lua script,
-  // as keeping the current sc_sid allows more useful :verbose messages.
-  if (str == NULL || !script_is_lua(current_sctx.sc_sid)) {
+  // Don't change sc_sid to SID_STR when sourcing a string from Lua or a non-UI RPC client, as
+  // keeping the current sc_sid allows more useful :verbose messages and undotree() "source".
+  if (str == NULL
+      || !(script_is_lua(current_sctx.sc_sid) || current_sctx.sc_sid == SID_API_CLIENT)) {
     current_sctx.sc_sid = sid;
     current_sctx.sc_lnum = 0;
   }
@@ -2519,7 +2523,7 @@ int find_script_by_name(char *name)
     // - If a script is deleted and another script is written, with a
     //   different name, the inode may be re-used.
     scriptitem_T *si = SCRIPT_ITEM(sid);
-    if (si->sn_name != NULL && path_fnamecmp(si->sn_name, name) == 0) {
+    if (si->sn_name != NULL && path_equal(si->sn_name, name, kPathCmpLiteral)) {
       return sid;
     }
   }
@@ -2531,7 +2535,8 @@ void ex_scriptnames(exarg_T *eap)
 {
   if (eap->addr_count > 0 || *eap->arg != NUL) {
     // :script {scriptId}: edit the script
-    if (eap->addr_count > 0 && !SCRIPT_ID_VALID(eap->line2)) {
+    if (eap->addr_count > 0
+        && (!SCRIPT_ID_VALID(eap->line2) || SCRIPT_ITEM(eap->line2)->sn_name == NULL)) {
       emsg(_(e_invarg));
     } else {
       if (eap->addr_count > 0) {
@@ -2561,19 +2566,6 @@ void ex_scriptnames(exarg_T *eap)
     }
   }
 }
-
-#ifdef BACKSLASH_IN_FILENAME
-/// Fix slashes in the list of script names for 'shellslash'.
-void scriptnames_slash_adjust(void)
-{
-  for (int i = 1; i <= script_items.ga_len; i++) {
-    if (SCRIPT_ITEM(i)->sn_name != NULL) {
-      slash_adjust(SCRIPT_ITEM(i)->sn_name);
-    }
-  }
-}
-
-#endif
 
 /// Get a pointer to a script name.  Used for ":verbose set".
 /// Message appended to "Last set from "
@@ -2787,7 +2779,7 @@ char *getsourceline(int c, void *cookie, int indent, bool do_concat)
 
   // Only concatenate lines starting with a \ when 'cpoptions' doesn't
   // contain the 'C' flag.
-  if (line != NULL && do_concat && (vim_strchr(p_cpo, CPO_CONCAT) == NULL)) {
+  if (line != NULL && do_concat && (vim_strchr(p_cpo, kCpoConcat) == NULL)) {
     char *p;
     // compensate for the one line read-ahead
     sp->sourcing_lnum--;
@@ -2891,8 +2883,9 @@ retry:
     have_read = true;
     ga.ga_len = len;
 
-    // If the line was longer than the buffer, read more.
-    if (ga.ga_maxlen - ga.ga_len == 1 && buf[len - 1] != '\n') {
+    // If reading from a file and the line was longer than the buffer, read more.
+    if (!sp->source_from_buf_or_str
+        && ga.ga_maxlen - ga.ga_len == 1 && buf[len - 1] != '\n') {
       continue;
     }
 

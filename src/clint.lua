@@ -788,7 +788,6 @@ local function check_includes(filename, lines, error)
     'mpack/object.h',
     'nvim/func_attr.h',
     'termkey/termkey.h',
-    'vterm/vterm.h',
     'xdiff/xdiff.h',
   }
 
@@ -1085,6 +1084,20 @@ local function check_language(filename, clean_lines, linenum, error)
       'runtime/printf',
       4,
       'Use xstrlcpy, xmemcpyz or snprintf instead of strcpy'
+    )
+  end
+
+  -- Check for strtol: it silently overflows/truncates and needs error-prone boilerplate.
+  -- TODO: also flag atoi, atol, atoll, strtoul, strtoll, strtoull.
+  local strtol_regex = vim.regex([[\<strtol\>]])
+  if strtol_regex:match_str(line) then
+    error(
+      filename,
+      linenum,
+      'runtime/deprecated',
+      4,
+      'Use getdigits()/getdigits_int() (or vim_str2nr() for non-decimal bases) instead of strtol, '
+        .. 'which overflows silently. See src/nvim/charset.c.'
     )
   end
 

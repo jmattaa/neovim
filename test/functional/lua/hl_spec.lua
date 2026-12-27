@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local exec_lua = n.exec_lua
 local eq = t.eq
 local eval = n.eval
@@ -107,10 +108,24 @@ describe('vim.hl.range', function()
       ^asdf{10:ghjkl}{100:$}                                                  |
       {10:«口=口»}{100:$}                                                    |
       qwerty{10:uiop}{100:$}                                                 |
-      {10:口口=口口}{1:$}                                                  |
+      {10:口口=口口}{100:$}                                                  |
       zxcvbnm{1:$}                                                    |
                                                                   |
     ]])
+  end)
+
+  it('clamps columns in a non-current buffer', function()
+    local marks = exec_lua(function()
+      local buf = vim.api.nvim_get_current_buf()
+      vim.cmd.new()
+      local ns = vim.api.nvim_create_namespace('')
+      vim.hl.range(buf, ns, 'Search', { 0, 100 }, { 2, 100 })
+      vim.hl.range(buf, ns, 'Search', { 3, 3 }, { 3, 100 })
+      return vim.tbl_map(function(mark)
+        return { mark[2], mark[3], mark[4].end_row, mark[4].end_col }
+      end, vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true }))
+    end)
+    eq({ { 0, 9, 2, 10 }, { 3, 3, 3, 13 } }, marks)
   end)
 
   it('removes highlight after `timeout`', function()

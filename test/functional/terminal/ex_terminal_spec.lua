@@ -2,6 +2,8 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each, after_each, finally =
+  t.describe, t.it, t.before_each, t.after_each, t.finally
 local assert_alive = n.assert_alive
 local clear, poke_eventloop = n.clear, n.poke_eventloop
 local testprg, source, eq, neq = n.testprg, n.source, t.eq, t.neq
@@ -11,7 +13,6 @@ local fn = n.fn
 local api = n.api
 local exec_lua = n.exec_lua
 local retry = t.retry
-local pcall_err = t.pcall_err
 local ok = t.ok
 local command = n.command
 local skip = t.skip
@@ -65,19 +66,27 @@ describe(':terminal', function()
   it('in normal-mode :split does not move cursor', function()
     if is_os('win') then
       command(
-        [[terminal for /L \\%I in (1,0,2) do ( echo foo & ping -w 100 -n 1 127.0.0.1 > nul )]]
+        -- "@" hides the command itself, which is long and would rewrap on resize.
+        [[terminal for /L \%I in (1,0,2) do @( echo foo & ping -w 100 -n 1 127.0.0.1 > nul )]]
       )
     else
       command([[terminal while true; do echo foo; sleep .1; done]])
     end
-    feed([[<C-\><C-N>M]]) -- move cursor away from last line
-    poke_eventloop()
-    eq(3, eval("line('$')")) -- window height
-    eq(2, eval("line('.')")) -- cursor is in the middle
-    feed(':vsplit<CR>')
-    eq(2, eval("line('.')")) -- cursor stays where we put it
-    feed(':split<CR>')
-    eq(2, eval("line('.')")) -- cursor stays where we put it
+    feed([[<C-\><C-N>]])
+    local function wait_output(lnum)
+      retry(nil, 4000, function()
+        ok(fn.line('$') > lnum)
+      end)
+    end
+    wait_output(3) -- Fill the window, else :vsplit puts the cursor on the last line.
+    feed('M') -- Move cursor away from last line.
+    local lnum = fn.line('.')
+    neq(lnum, fn.line('$'))
+    for _, cmd in ipairs({ 'vsplit', 'split' }) do
+      feed((':%s<CR>'):format(cmd))
+      wait_output(fn.line('$'))
+      eq(lnum, fn.line('.')) -- Cursor stays where we put it.
+    end
   end)
 
   it('Enter/Leave does not increment jumplist #3723', function()
@@ -266,6 +275,16 @@ local function test_terminal_with_fake_shell(backslash)
     ]])
   end)
 
+  it('spawns in CWD effective at time of invocation', function()
+    -- Run "echo" so the default TermClose handler does not auto-delete an exitcode=0 shell.
+    command('terminal echo')
+    local dir = fn.bufname():match('^term://(.-)//')
+    local parentdir = fn.fnamemodify(fn.getcwd(), ':h') -- Absolute, so 'cdpath' cannot interfere.
+    command(('bcd %s'):format(fn.fnameescape(parentdir))) -- :terminal should use this CWD.
+    command('terminal echo')
+    eq(fn.fnamemodify(dir, ':h'), fn.bufname():match('^term://(.-)//'))
+  end)
+
   it('allows quotes and slashes', function()
     command([[terminal echo 'hello' \ "world"]])
     screen:expect([[
@@ -358,7 +377,7 @@ local function test_terminal_with_fake_shell(backslash)
   end)
 end
 
-describe(':terminal (with fake shell)', function()
+describe(':terminal (fake shell)', function()
   test_terminal_with_fake_shell(false)
   if is_os('win') then
     describe("when 'shell' uses backslashes", function()

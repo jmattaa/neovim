@@ -22,8 +22,10 @@ return {
     BufWriteCmd = true, -- write buffer using command
     BufWritePost = true, -- after writing a buffer
     BufWritePre = true, -- before writing a buffer
+    ChanClose = false,
     ChanInfo = false, -- info was received about channel
     ChanOpen = false, -- channel was opened
+    CmdAtom = false, -- after an atomic user operation (motion, operator, insert, mapping, …)
     CmdUndefined = false, -- command undefined
     CmdlineChanged = false, -- command line was modified
     CmdlineEnter = false, -- after entering cmdline mode
@@ -97,6 +99,7 @@ return {
     SearchWrapped = true, -- after the search wrapped around
     SessionLoadPost = false, -- after loading a session file
     SessionLoadPre = false, -- before loading a session file
+    SessionWritePre = false, -- before writing a session file
     SessionWritePost = false, -- after writing a session file
     ShellCmdPost = false, -- after ":!cmd"
     ShellFilterPost = true, -- after ":1,2!cmd", ":w !cmd", ":r !cmd".
@@ -121,7 +124,7 @@ return {
     TermEnter = false, -- after entering Terminal mode
     TermLeave = false, -- after leaving Terminal mode
     TermOpen = false, -- after opening a terminal buffer
-    TermRequest = false, -- after an unhandled OSC sequence is emitted
+    TermRequest = false, -- after an OSC, DCS, or APC sequence is emitted
     TermResponse = false, -- after setting "v:termresponse"
     TextChanged = true, -- text was modified
     TextChangedI = true, -- text was modified in Insert mode(no popup)
@@ -171,6 +174,7 @@ return {
     Progress = true,
     RecordingEnter = true,
     RecordingLeave = true,
+    SessionWritePre = true,
     Signal = true,
     TabMoved = true,
     TabNewEntered = true,

@@ -47,7 +47,6 @@
 #include "nvim/os/os.h"
 #include "nvim/path.h"
 #include "nvim/types_defs.h"
-#include "nvim/ui.h"
 #include "nvim/vim_defs.h"
 
 #ifdef HAVE_SYS_UIO_H
@@ -58,6 +57,7 @@
 # include "nvim/mbyte.h"
 # include "nvim/option.h"
 # include "nvim/os/os_win_console.h"
+# include "nvim/os/time.h"
 # include "nvim/strings.h"
 #endif
 
@@ -93,11 +93,7 @@ int os_chdir(const char *path)
     smsg(0, "chdir(%s)", path);
     verbose_leave();
   }
-  int err = uv_chdir(path);
-  if (err == 0) {
-    ui_call_chdir(cstr_as_string(path));
-  }
-  return err;
+  return uv_chdir(path);
 }
 
 /// Get the name of current directory.
@@ -554,6 +550,20 @@ os_dup_dup:
   return ret;
 }
 
+/// Duplicates file descriptor `fd` and marks the copy close-on-exec (Unix) / non-inheritable
+/// (Windows), so the duped fd is not leaked to spawned child processes.
+///
+/// @return New file descriptor, or libuv error code (< 0) if the dup failed.
+int os_dup_cloexec(const int fd)
+  FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  int newfd = os_dup(fd);
+  if (newfd >= 0) {
+    os_set_cloexec(newfd);
+  }
+  return newfd;
+}
+
 /// Open the file descriptor for stdin.
 int os_open_stdin_fd(void)
 {
@@ -564,7 +574,7 @@ int os_open_stdin_fd(void)
     stdin_dup_fd = os_dup(STDIN_FILENO);
 #ifdef MSWIN
     // Replace the original stdin with the console input handle.
-    os_replace_stdin_to_conin();
+    os_redirect_stdin_to_conin();
 #endif
   }
   return stdin_dup_fd;
@@ -790,6 +800,16 @@ int os_setperm(const char *const name, int perm)
   return (r == kLibuvSuccess ? OK : FAIL);
 }
 
+/// Set the permission of the file referred to by the open file descriptor.
+///
+/// @return `OK` for success, `FAIL` for failure.
+int os_fsetperm(int fd, int perm)
+{
+  int r;
+  RUN_UV_FS_FUNC(r, uv_fs_fchmod, fd, perm, NULL);
+  return (r == kLibuvSuccess ? OK : FAIL);
+}
+
 #ifdef HAVE_XATTR
 /// Copy extended attributes from_file to to_file
 void os_copy_xattr(const char *from_file, const char *to_file)
@@ -998,6 +1018,13 @@ int os_rename(const char *path, const char *new_path)
 {
   int r;
   RUN_UV_FS_FUNC(r, uv_fs_rename, path, new_path, NULL);
+#ifdef MSWIN
+  // Retry a few times, in case another process (AV, indexer, another Nvim) has the file open.
+  for (uint64_t ms = 1; (r == UV_EPERM || r == UV_EBUSY) && ms <= 64; ms *= 4) {
+    os_sleep(ms);
+    RUN_UV_FS_FUNC(r, uv_fs_rename, path, new_path, NULL);
+  }
+#endif
   return (r == kLibuvSuccess ? OK : FAIL);
 }
 
@@ -1186,6 +1213,68 @@ bool os_fileinfo(const char *path, FileInfo *file_info)
 {
   CLEAR_POINTER(file_info);
   return os_stat(path, &(file_info->stat)) == kLibuvSuccess;
+}
+
+/// Parses `path` into a `FileInfo` structure.
+///
+/// TODO(ntdiary): Could be extended for path.c cleanup and path normalization
+/// logic. Eventually merge this with `os_fileinfo`
+///
+/// TODO(justinmk): return value is meaningless currently.
+bool os_fileinfo2(const char *path, FileInfo *info)
+  FUNC_ATTR_NONNULL_ALL
+{
+  CLEAR_POINTER(info);
+  if (path_with_url(path)) {
+    return true;
+  }
+  // Preserves the leading two "/"; 3+ "///…" collapse to a single "/" (IEEE 1003.1).
+  // Same rule applies to kPathUNC/kPathGeneric on Windows, but not to kPathDevice or
+  // kPathDeviceUNC, where the leading "//" is significant.
+  const char *p = path_skip_sep(path, false);
+  size_t leading_slashes = (size_t)(p - path);
+#ifdef MSWIN
+  if (leading_slashes == 0 && ASCII_ISALPHA(p[0]) && p[1] == ':') {
+    info->type = kPathDrive;
+    p = path_skip_sep(p + 2, false);
+    info->rest_off = (size_t)(p - path);
+    return true;
+  }
+  if (leading_slashes >= 2 && (p[0] == '?' || p[0] == '.')) {
+    if (!vim_ispathsep_nocolon(p[1])) {
+      return true;
+    }
+    info->type = kPathDevice;
+    info->prefix_off = leading_slashes - 2;
+    p = path_skip_sep(p + 2, false);
+    if (vim_strnicmp_asc(p, "unc", 3) == 0 && vim_ispathsep_nocolon(p[3])) {
+      info->type = kPathDeviceUNC;
+      p = path_skip_sep(p + 4, false);
+      info->root_off = (size_t)(p - path);
+      goto server;
+    }
+    info->root_off = (size_t)(p - path);
+    if (ASCII_ISALPHA(p[0]) && p[1] == ':') {
+      p += 2;
+    }
+    p = path_skip_sep(path_next_component(p), false);
+    info->rest_off = (size_t)(p - path);
+    return true;
+  }
+  if (leading_slashes == 2) {
+    info->type = kPathUNC;
+  server:
+    p = path_skip_sep(path_next_component(p), false);
+    p = path_skip_sep(path_next_component(p), false);
+    info->rest_off = (size_t)(p - path);
+    return true;
+  }
+#endif
+  info->type = kPathGeneric;
+  info->rest_off = leading_slashes;
+  info->root_off = leading_slashes > 2 ? leading_slashes - 1 : 0;
+  info->prefix_off = info->root_off;
+  return true;
 }
 
 /// Get the file information for a given path without following links

@@ -215,6 +215,11 @@ static void fuzzy_match_in_list(list_T *const l, char *const str, const bool mat
   int match_count = 0;
   uint32_t matches[FUZZY_MATCH_MAX_LEN];
 
+  // The "text_cb" callback must not change the List, it could free the
+  // current item.  VAR_FIXED, so that :unlockvar can't undo it.
+  const VarLockStatus prev_lock = tv_list_locked(l);
+  tv_list_set_lock(l, VAR_FIXED);
+
   // For all the string items in items, get the fuzzy matching score
   TV_LIST_ITER(l, li, {
     if (max_matches > 0 && match_count >= max_matches) {
@@ -287,6 +292,8 @@ static void fuzzy_match_in_list(list_T *const l, char *const str, const bool mat
     }
     tv_clear(&rettv);
   });
+
+  tv_list_set_lock(l, prev_lock);
 
   if (match_count > 0) {
     // Sort the list by the descending order of the match score
@@ -700,7 +707,7 @@ void fuzmatch_str_free(fuzmatch_str_T *const fuzmatch, int count)
     return;
   }
   for (int i = 0; i < count; i++) {
-    xfree(fuzmatch[count].str);
+    xfree(fuzmatch[i].str);
   }
   xfree(fuzmatch);
 }
@@ -757,11 +764,12 @@ static int has_match(const char *const needle, const char *const haystack)
 
   while (*n_ptr) {
     const int n_char = utf_ptr2char(n_ptr);
+    const int n_upper = mb_toupper(n_char);
     bool found = false;
 
     while (*h_ptr) {
       const int h_char = utf_ptr2char(h_ptr);
-      if (n_char == h_char || mb_toupper(n_char) == h_char) {
+      if (h_char == n_char || h_char == n_upper) {
         found = true;
         h_ptr += utfc_ptr2len(h_ptr);
         break;
@@ -896,12 +904,23 @@ static score_t match_positions(const char *const needle, const char *const hayst
     // Since this method can only be called with a haystack which
     // matches needle. If the lengths of the strings are equal the
     // strings themselves must also be equal (ignoring case).
-    if (positions) {
-      for (int i = 0; i < n; i++) {
-        positions[i] = (uint32_t)i;
+    // After truncation to MATCH_MAX_LEN n == m can also happen for
+    // unequal strings, so check before taking the shortcut.
+    bool equal = true;
+    for (int i = 0; i < n; i++) {
+      if (match.lower_needle[i] != match.lower_haystack[i]) {
+        equal = false;
+        break;
       }
     }
-    return (score_t)SCORE_MAX;
+    if (equal) {
+      if (positions) {
+        for (int i = 0; i < n; i++) {
+          positions[i] = (uint32_t)i;
+        }
+      }
+      return (score_t)SCORE_MAX;
+    }
   }
 
   // ensure n * MATCH_MAX_LEN * 2 won't overflow

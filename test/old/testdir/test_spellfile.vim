@@ -322,6 +322,21 @@ func Test_spellfile_format_error()
   " SN_SOFO: multi-byte characters in sofofrom and sofoto
   call Spellfile_Test(0z0600000000080002CF810002CF82FF000000000000000000000000, '')
 
+  " SN_SAL (empty) followed by SN_SOFO with two multi-byte 'from' characters
+  " sharing the same low byte.  A preceding SN_SAL poisons sl_sal_first[], so
+  " without a reset set_sofo() under-counts and writes out of bounds.  Both
+  " sections are not allowed.
+  call Spellfile_Test(0z05000000000300000006000000000A0004CAABCEAB00024142FF000000000000000000000000, 'E759:')
+
+  " SN_SOFO twice: the second one freed the first as SN_SAL items.
+  call Spellfile_Test(0z060000000006000161000162060000000006000161000162FF000000000000000000000000, 'E759:')
+
+  " SN_SOFO followed by SN_SAL
+  call Spellfile_Test(0z06000000000600016100016205000000000700000101610162FF000000000000000000000000, 'E759:')
+
+  " SN_SAL twice
+  call Spellfile_Test(0z0500000000070000010161016205000000000700000101610162FF000000000000000000000000, 'E759:')
+
   " SN_COMPOUND: compmax is less than 2
   call Spellfile_Test(0z08000000000101, 'E759:')
 
@@ -405,7 +420,36 @@ func Test_spellfile_format_error()
   " PREFIXTREE: invalid nodeidx
   call Spellfile_Test(0zFF00000000000000000000000201010000, 'E759:')
 
+  " LWORDTREE: BY_INDEX with a zero <xbyte>, which would keep SHARED_MASK in
+  " the index of an end-of-word entry.
+  call Spellfile_Test(0zFF00000003020100000100000000000000000000, 'E759:')
+
   let &rtp = save_rtp
+endfunc
+
+" An over-length soundfold() argument must not overflow the MAXWLEN result
+" buffer in the single-byte branch of spell_soundfold_sal().
+func Test_spellfile_soundfold_sal_overflow()
+  throw 'Skipped: Nvim does not support enc=latin1'
+  let save_enc = &encoding
+  set encoding=latin1
+  " A SAL map that appends without collapsing, so the result is not shorter
+  " than the input.
+  call writefile(['SET ISO8859-1', 'SAL collapse_result false',
+	\ 'SAL a aaaa', 'SAL b bbbb'], 'Xsal.aff')
+  call writefile(['2', 'hello', 'world'], 'Xsal.dic')
+  mkspell! Xsal Xsal
+  set spl=Xsal.latin1.spl spell
+
+  " 253 input characters hit the buffer boundary; the result must not exceed
+  " MAXWLEN - 1.
+  call assert_true(strlen(soundfold(repeat('a', 253))) <= 253)
+
+  set nospell spl& spelllang&
+  call delete('Xsal.aff')
+  call delete('Xsal.dic')
+  call delete('Xsal.latin1.spl')
+  let &encoding = save_enc
 endfunc
 
 " Test for format errors in suggest file
@@ -1250,6 +1294,356 @@ func Test_mkspell_no_compflag_overflow()
   call assert_fails('mkspell! Xcompbof.spl Xcompbof',
         \ 'Too many postponed prefixes and/or compound flags')
   call assert_false(filereadable('Xcompbof.spl'))
+endfunc
+
+func Test_spell_sug_tree_count_words_overflow()
+  " A crafted .spl/.sug pair with a BY_INDEX self-cycle in the fold word tree
+  " parses cleanly (shared refs aren't recursed, so read_tree_node()'s depth
+  " cap never trips), but drove tree_count_words() past its MAXWLEN-sized depth
+  " arrays -> stack out-of-bounds write.  The walk only happens when
+  " spellsuggest() loads the matching .sug.  Reaching the assert == no OOB.
+  call mkdir('Xrtp/spell', 'pR')
+  " VIMspell + v50, SN_SUGFILE(ts), SN_END, LWORDTREE{node:1,BY_INDEX->0,'A'},
+  " empty KWORDTREE/PREFIXTREE
+  let spl = eval('0z56494D7370656C6C320B0000000008000000001234'
+        \ .. '5678FF000000020101000000410000000000000000')
+  " VIMsug + v1, matching ts, SUGWORDTREE word "a", empty SUGTABLE
+  let sug = 0z56494D737567010000000012345678000000040161010000000000
+  call writefile(spl, 'Xrtp/spell/xx.utf-8.spl', 'b')
+  call writefile(sug, 'Xrtp/spell/xx.utf-8.sug', 'b')
+
+  new
+  set runtimepath+=./Xrtp
+  set spelllang=xx
+  set spell
+  " Unpatched: OOB write here (ASan abort, or crash).  Patched: returns a list.
+  call assert_equal(v:t_list, type(spellsuggest('helloo')))
+
+  set spell& spelllang& runtimepath&
+  bwipe!
+endfunc
+
+" A word longer than MAXWLEN must not overflow the soundfold result buffer in
+" the single-byte SOFO branch of spell_soundfold_sofo().
+func Test_soundfold_overflow()
+  throw 'Skipped: Nvim does not support setting encoding=latin1'
+  let _enc=&enc
+  set enc=latin1
+  call writefile(['SOFOFROM ab', 'SOFOTO xy'], 'Xtest.aff', 'D')
+  call writefile(['1', 'foo'], 'Xtest.dic', 'D')
+  mkspell! Xtest Xtest
+  defer delete('Xtest.latin1.spl')
+  defer delete('Xtest.latin1.sug')
+  setl spelllang=Xtest.latin1.spl spell
+
+  " Before the fix the copy loop wrote one byte per input byte into a
+  " MAXWLEN (254) stack buffer with no upper bound, smashing the stack.
+  let sound = soundfold(repeat('ab', 300))
+  call assert_true(strlen(sound) < 254, 'soundfold result exceeds MAXWLEN')
+
+  set spell& spelllang&
+  let &enc = _enc
+endfunc
+
+func Test_spell_sal_sofo_truncated()
+  call mkdir('Xspelldir/spell', 'pR')
+
+  " "VIMspell" <ver=0x32>
+  "   SN_SAL(5)  flags=0 len=7   : <salflags=0><salcount=0,1><a><0><1>a<1>a
+  "   SN_SOFO(6) flags=0 len=0   : truncated, no body -> EOF in reader
+  " (28 bytes total)
+  let bytes = 0z56494d7370656c6c.3205000000000700.000101610161060000.000000
+  call writefile(bytes, 'Xspelldir/spell/Xx.utf-8.spl', 'b')
+
+  let save_rtp = &rtp
+  set rtp=./Xspelldir
+  try
+    set spelllang=Xx
+    silent! set spell
+  catch
+    " an error message is fine; a crash is not
+  endtry
+
+  " Reaching this point means Vim did not crash on the crafted file.
+  call assert_true(v:true)
+
+  set nospell
+  set spelllang&
+  let &rtp = save_rtp
+endfunc
+
+" A <prefcondnr> in the prefix tree that is truncated reads as -1, which used to
+" be stored as the condition index and then used to index sl_prefprog[].
+func Test_spellfile_truncated_prefcondnr()
+  " PFXPOSTPONE puts the prefixes in the prefix tree, the conditions are what
+  " make a <prefcondnr> be written for each of them.
+  call writefile(['SET UTF-8', 'PFXPOSTPONE',
+	\ 'PFX A Y 1', 'PFX A 0 un [a-z]',
+	\ 'PFX B Y 1', 'PFX B 0 re [b-d]',
+	\ 'PFX C Y 1', 'PFX C 0 de [c-f]'], 'Xpfx.aff', 'D')
+  call writefile(['3', 'apple/A', 'bread/B', 'cat/C'], 'Xpfx.dic', 'D')
+  mkspell! Xpfx.spl Xpfx
+  defer delete('Xpfx.spl')
+
+  let bytes = readfile('Xpfx.spl', 'B')
+
+  " Truncating anywhere in the prefix tree must give an error, not store a
+  " negative condition index.  Every truncation needs its own file name, a
+  " spell file that has been read once is cached by its name.
+  for n in range(len(bytes) - 40, len(bytes) - 1)
+    let fname = 'Xtrunc' .. n .. '.spl'
+    call writefile(bytes[0 : n - 1], fname)
+    try
+      execute 'set spl=' .. fname
+      set spell
+    catch /E75[789]:/
+    endtry
+    " Use the prefix tree, in case a bad index was stored.
+    call spellbadword('unapple')
+    call spellbadword('rebread')
+    set nospell spl&
+    call delete(fname)
+  endfor
+
+  " The valid file still works, prefixed words are recognized.
+  set spl=Xpfx.spl spell
+  call assert_equal(['', ''], spellbadword('unapple'))
+  call assert_equal(['', ''], spellbadword('rebread'))
+
+  set nospell spl& spelllang&
+endfunc
+
+" A crafted .sug file whose fold word tree has a BY_INDEX reference into the
+" middle of a node made tree_count_words() read beyond the end of the tree.
+" Such a reference is now rejected when reading the tree.
+func Test_spell_sug_tree_count_words_index_overflow()
+  call mkdir('Xrtp/spell', 'pR')
+  " VIMspell + v50, SN_SUGFILE(ts), SN_END, LWORDTREE word "a",
+  " empty KWORDTREE/PREFIXTREE
+  let spl = eval('0z56494D7370656C6C320B000000000800000000650000'
+        \ .. '01FF00000004016101000000000000000000')
+  " VIMsug + v1, matching ts, SUGWORDTREE{node:1,BY_INDEX->1,'A'}, empty
+  " SUGTABLE
+  let sug = 0z56494D7375670100000000650000010000000201010000014100000000
+  call writefile(spl, 'Xrtp/spell/Xoverflow.utf-8.spl', 'b')
+  call writefile(sug, 'Xrtp/spell/Xoverflow.utf-8.sug', 'b')
+
+  new
+  set runtimepath+=./Xrtp
+  set spelllang=Xoverflow
+  set spell
+  call assert_fails("call spellsuggest('helllo')", 'E782:')
+
+  set spell& spelllang& runtimepath&
+  bwipe!
+endfunc
+
+" A crafted .spl file whose fold word tree has a BY_INDEX reference into the
+" middle of a node made the byte there be used as a sibling count, reading
+" beyond the end of the tree.
+func Test_spell_word_tree_index_into_node()
+  call mkdir('Xrtp/spell', 'pR')
+  " VIMspell + v50, SN_END, LWORDTREE{node:2,BY_INDEX->4 'Y','A'},
+  " {node:2,'m',end-of-word}, {node:1,end-of-word}, empty KWORDTREE and
+  " PREFIXTREE.  Index 4 is the 'm' (109) in the second node.
+  let spl = 0z56494D7370656C6C32FF000000080201000004594102.6D00.0100.0000000000000000
+  call writefile(spl, 'Xrtp/spell/Xbyidx.utf-8.spl', 'b')
+
+  " Clear any previously loaded spell files.
+  set encoding=utf-8
+  new
+  set runtimepath+=./Xrtp
+  set spelllang=Xbyidx
+  call assert_fails('set spell', 'E759:')
+  call assert_fails('spelldump', 'E756:')
+
+  set spell& spelllang& runtimepath&
+  %bwipe!
+endfunc
+
+" Test for a .dic word with many affix flags and for a flag listed more than
+" once.  The affix headers are looked up by flag, so every flag must still be
+" applied, and only the flags listed for the word.
+func Test_aff_flags_repeated_and_many()
+  let aff = []
+  for c in split('ABCDEFGHIJKLMNOPQRSTUVWXYZ', '\zs')
+    call add(aff, 'SFX ' .. c .. ' Y 1')
+    call add(aff, 'SFX ' .. c .. ' 0 ' .. tolower(c) .. ' .')
+  endfor
+  call mkdir('Xrtp/spell', 'pR')
+  call writefile(aff, 'Xrtp/spell/Xtest.aff')
+  call writefile(['3', 'run/ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'walk/AAB',
+        \ 'jump/ZA'], 'Xrtp/spell/Xtest.dic')
+  silent mkspell! Xrtp/spell/Xtest.utf-8.spl Xrtp/spell/Xtest
+  let save_rtp = &rtp
+  try
+    set runtimepath=./Xrtp
+    set spelllang=Xtest
+    set spell
+
+    " All 26 suffixes apply to "run"
+    for c in split('abcdefghijklmnopqrstuvwxyz', '\zs')
+      call assert_equal(['', ''], spellbadword('run' .. c), 'run' .. c)
+    endfor
+
+    " "walk" lists flag A twice and B once: only "walka" and "walkb" are good
+    call assert_equal(['', ''], spellbadword('walka'))
+    call assert_equal(['', ''], spellbadword('walkb'))
+    call assert_equal(['walkc', 'bad'], spellbadword('walkc'))
+
+    " "jump" has flags Z and A
+    call assert_equal(['', ''], spellbadword('jumpz'))
+    call assert_equal(['', ''], spellbadword('jumpa'))
+    call assert_equal(['jumpb', 'bad'], spellbadword('jumpb'))
+  finally
+    let &rtp = save_rtp
+    set spell& spelllang&
+    %bw!
+  endtry
+endfunc
+
+" Test for a numeric flag list with an empty field: the empty field is the
+" zero flag, as in flag_in_afflist(), so the "0" suffix applies to "run".
+func Test_aff_flag_num_empty_field()
+  call mkdir('Xrtp/spell', 'pR')
+  call writefile(['FLAG num', 'SFX 0 Y 1', 'SFX 0 0 s .', 'SFX 1 Y 1',
+        \ 'SFX 1 0 ed .'], 'Xrtp/spell/Xtest.aff')
+  call writefile(['1', 'run/1,,2'], 'Xrtp/spell/Xtest.dic')
+  silent mkspell! Xrtp/spell/Xtest.utf-8.spl Xrtp/spell/Xtest
+  let save_rtp = &rtp
+  try
+    set runtimepath=./Xrtp
+    set spelllang=Xtest
+    set spell
+    call assert_equal(['', ''], spellbadword('runs'))
+    call assert_equal(['', ''], spellbadword('runed'))
+  finally
+    let &rtp = save_rtp
+    set spell& spelllang&
+    %bw!
+  endtry
+endfunc
+
+" Test for two-character affix flags ("FLAG long") with repeated flags.
+func Test_aff_flag_long_repeated()
+  call mkdir('Xrtp/spell', 'pR')
+  call writefile(['FLAG long', 'SFX Aa Y 1', 'SFX Aa 0 x .', 'SFX Bb Y 1',
+        \ 'SFX Bb 0 y .'], 'Xrtp/spell/Xtest.aff')
+  call writefile(['2', 'run/AaBb', 'walk/BbBbAa'], 'Xrtp/spell/Xtest.dic')
+  silent mkspell! Xrtp/spell/Xtest.utf-8.spl Xrtp/spell/Xtest
+  let save_rtp = &rtp
+  try
+    set runtimepath=./Xrtp
+    set spelllang=Xtest
+    set spell
+    call assert_equal(['', ''], spellbadword('runx'))
+    call assert_equal(['', ''], spellbadword('runy'))
+    call assert_equal(['', ''], spellbadword('walkx'))
+    call assert_equal(['', ''], spellbadword('walky'))
+  finally
+    let &rtp = save_rtp
+    set spell& spelllang&
+    %bw!
+  endtry
+endfunc
+
+" Test for an upper-case flag that is one character and a lower-case flag
+" that is one character with "FLAG caplong".
+func Test_aff_flag_caplong()
+  call mkdir('Xrtp/spell', 'pR')
+  call writefile(['FLAG caplong', 'SFX Ab Y 1', 'SFX Ab 0 k .', 'SFX c Y 1',
+        \ 'SFX c 0 m .'], 'Xrtp/spell/Xtest.aff')
+  call writefile(['2', 'run/AbcAb', 'walk/c'], 'Xrtp/spell/Xtest.dic')
+  silent mkspell! Xrtp/spell/Xtest.utf-8.spl Xrtp/spell/Xtest
+  let save_rtp = &rtp
+  try
+    set runtimepath=./Xrtp
+    set spelllang=Xtest
+    set spell
+    call assert_equal(['', ''], spellbadword('runk'))
+    call assert_equal(['', ''], spellbadword('runm'))
+    call assert_equal(['', ''], spellbadword('walkm'))
+    call assert_equal(['walkk', 'bad'], spellbadword('walkk'))
+  finally
+    let &rtp = save_rtp
+    set spell& spelllang&
+    %bw!
+  endtry
+endfunc
+
+" Test for prefix flags: a prefix flag listed twice, and a prefix and a suffix
+" flag on the same word.
+func Test_aff_prefix_flags_repeated()
+  call mkdir('Xrtp/spell', 'pR')
+  call writefile(['PFX P Y 1', 'PFX P 0 un .', 'SFX S Y 1', 'SFX S 0 s .'],
+        \ 'Xrtp/spell/Xtest.aff')
+  call writefile(['2', 'walk/PPS', 'jump/P'], 'Xrtp/spell/Xtest.dic')
+  silent mkspell! Xrtp/spell/Xtest.utf-8.spl Xrtp/spell/Xtest
+  let save_rtp = &rtp
+  try
+    set runtimepath=./Xrtp
+    set spelllang=Xtest
+    set spell
+    call assert_equal(['', ''], spellbadword('unwalk'))
+    call assert_equal(['', ''], spellbadword('walks'))
+    call assert_equal(['', ''], spellbadword('unjump'))
+    " The prefix also applies to the word with the suffix; the spell file is
+    " the same as the one made by the unmodified build.
+    call assert_equal(['', ''], spellbadword('unwalks'))
+  finally
+    let &rtp = save_rtp
+    set spell& spelllang&
+    %bw!
+  endtry
+endfunc
+
+" A zero length LWORDTREE in a spell file is valid: spell_read_tree() returns
+" without setting "byts".  Loading the matching .sug file still called
+" tree_count_words() for that tree and dereferenced the NULL pointer.
+func Test_spell_sug_tree_count_words_empty_wordtree()
+  call mkdir('Xemptytree/spell', 'pR')
+  " VIMspell v50, SN_SUGFILE(timestamp), SN_END, empty LWORDTREE,
+  " KWORDTREE and PREFIXTREE
+  let spl = 0z56494D7370656C6C320B00000000080102030405060708FF000000000000000000000000
+  " VIMsug v1, matching timestamp, empty SUGWORDTREE and empty SUGTABLE
+  let sug = 0z56494D7375670101020304050607080000000000000000
+  call writefile(spl, 'Xemptytree/spell/xx.utf-8.spl', 'b')
+  call writefile(sug, 'Xemptytree/spell/xx.utf-8.sug', 'b')
+
+  new
+  set runtimepath+=./Xemptytree
+  set spelllang=xx
+  set spell
+  " Unpatched: SEGV in tree_count_words() when the .sug file is loaded.
+  call assert_equal(v:t_list, type(spellsuggest('helloo')))
+
+  set spell& spelllang& runtimepath&
+  bwipe!
+  call delete('Xemptytree', 'rf')
+endfunc
+
+" The same for a zero length SUGWORDTREE in the suggest file, with a spell file
+" that does have a word tree.
+func Test_spell_sug_tree_count_words_empty_sugtree()
+  call mkdir('Xemptysug/spell', 'pR')
+  " VIMspell v50, SN_SUGFILE(timestamp), SN_END, LWORDTREE with word "a",
+  " empty KWORDTREE and PREFIXTREE
+  let spl = eval('0z56494D7370656C6C320B000000000800000000650000'
+        \ .. '01FF00000004016101000000000000000000')
+  " VIMsug v1, matching timestamp, empty SUGWORDTREE and empty SUGTABLE
+  let sug = 0z56494D7375670100000000650000010000000000000000
+  call writefile(spl, 'Xemptysug/spell/Xempty.utf-8.spl', 'b')
+  call writefile(sug, 'Xemptysug/spell/Xempty.utf-8.sug', 'b')
+
+  new
+  set runtimepath+=./Xemptysug
+  set spelllang=Xempty
+  set spell
+  " Unpatched: SEGV in tree_count_words() when the .sug file is loaded.
+  call assert_equal(v:t_list, type(spellsuggest('helloo')))
+
+  set spell& spelllang& runtimepath&
+  bwipe!
 endfunc
 
 " vim: shiftwidth=2 sts=2 expandtab

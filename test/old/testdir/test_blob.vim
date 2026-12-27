@@ -306,6 +306,20 @@ func Test_blob_index_assign()
       LET b[3 : 4] = 0z3344
   END
   call CheckLegacyAndVim9Failure(lines, 'E979:')
+
+  " A value that is not a Blob, through "any" in a compiled function, must
+  " not be used as a Blob.  Only detected with ASan for some values.
+  for v in ["'ab'", '7', '1.5', 'true', '(1, 2)', '[1, 2]', '{a: 1}',
+        \ 'null_blob']
+    let lines =<< trim eval END
+      var b: any = 0z00112233
+      var v: any = {v}
+      b[1 : 2] = v
+    END
+    call CheckDefExecFailure(lines, 'E709: [:] requires a List or Blob value', 3)
+  endfor
+  call CheckLegacyAndVim9Failure(['VAR b = 0z0011', 'LET b[0 : 1] = v:_null_blob'],
+        \ 'E709: [:] requires a List or Blob value')
 endfunc
 
 func Test_blob_for_loop()
@@ -794,6 +808,21 @@ func Test_list2blob()
   call assert_equal(0z, list2blob(v:_null_list))
 endfunc
 
+func Test_list2blob_large()
+  let values = repeat(range(256), 32)
+  let b = list2blob(values)
+  call assert_equal(values, blob2list(b))
+  call add(b, 42)
+  call assert_equal(42, remove(b, -1))
+  call assert_equal(values, blob2list(b))
+  call assert_equal(range(255, 0, -1), blob2list(list2blob(range(255, 0, -1))))
+
+  call add(values, 256)
+  call assert_fails('call list2blob(values)', 'E1239:')
+  let values[-1] = []
+  call assert_fails('call list2blob(values)', 'E745:')
+endfunc
+
 " The following used to cause an out-of-bounds memory access
 func Test_blob2string()
   let v = '0z' .. repeat('01010101.', 444)
@@ -812,6 +841,10 @@ func Test_blob_repeat()
   call assert_equal(0z, repeat(0z1234, 0))
   call assert_equal(0z1234, repeat(0z1234, 1))
   call assert_equal(0z12341234, repeat(0z1234, 2))
+
+  " Overflow test
+  call assert_fails('call repeat(0z010203040506, 715827883)', 'E1510:')
+  call assert_fails('call repeat(0z12, 4294967297)', 'E1510:')
 endfunc
 
 " Test for blob allocation failure
@@ -902,6 +935,32 @@ func Test_blob_byte_set_invalid_value()
     LET b[0] = 229539777187355
   END
   call CheckSourceLegacyAndVim9Failure(lines, 'E1239: Invalid value for blob:')
+endfunc
+
+func Test_blob_utf16be_encoding()
+  CheckFeature iconv
+
+  " Write utf-16be
+  new
+  setl nobomb
+  call setline(1, "A\u3042")
+  write ++enc=utf-16be ++ff=unix Xutf16be
+  defer delete('Xutf16be')
+  bwipe!
+
+  let bytes = readblob('Xutf16be')
+  " 'A' = U+0041 -> 00 41 (BE), U+3042 -> 30 42 (BE)
+  call assert_equal(0z0041.3042, bytes[0:3])
+
+  " iconv
+  let s = "A\u3042Z"
+  let be = iconv(s, 'utf-8', 'utf-16be')
+  if be == s
+    " iconv lacks utf-16be support
+    return
+  endif
+  call assert_equal(s, iconv(be, 'utf-16be', 'utf-8'))
+  call assert_notequal(be, iconv(s, 'utf-8', 'utf-16le'))
 endfunc
 
 " vim: shiftwidth=2 sts=2 expandtab

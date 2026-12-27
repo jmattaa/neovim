@@ -160,8 +160,16 @@ func Test_skipped_python3_command_does_not_affect_pyxversion()
   call assert_equal(0, &pyxversion)  " This assertion would have failed with Vim 8.0.0251. (pyxversion was introduced in 8.0.0251.)
 endfunc
 
+func Test_skipped_pythonx_command_does_not_affect_pyxversion()
+  CheckFeature python_compiled
+  set pyxversion=0
+  if 0
+    pythonx import vim
+  endif
+  call assert_equal(0, &pyxversion)
+endfunc
+
 func _SetUpHiddenBuffer()
-  py3 import vim
   new
   edit hidden
   setlocal bufhidden=hide
@@ -211,7 +219,6 @@ func Test_Write_To_HiddenBuffer_Does_Not_Fix_Cursor_ClearLine()
 endfunc
 
 func _SetUpVisibleBuffer()
-  py3 import vim
   new
   let lnum = 0
   while lnum < 10
@@ -538,6 +545,22 @@ func Test_python3_list_del_items()
   py3 l = vim.bindeval('l')
   py3 del l[2:4:-2]
   let l = [0, 1, 2, 3]
+endfunc
+
+" Iterating over a vim.List while Vim script removes the current item
+func Test_python3_list_iter_remove()
+  throw 'Skipped: Nvim does not support vim.bindeval()'
+  let g:iter_l = ['a', 'b', 'c', 'd']
+  py3 << trim EOF
+    seen = []
+    for x in vim.bindeval('g:iter_l'):
+        seen.append(x)
+        vim.command('call remove(g:iter_l, 0)')
+  EOF
+  call assert_equal(['a', 'b', 'c', 'd'], py3eval('seen'))
+  call assert_equal([], g:iter_l)
+  py3 del seen
+  unlet g:iter_l
 endfunc
 
 func Test_python3_dict_del_items()
@@ -3670,6 +3693,46 @@ func Test_python3_keyboard_interrupt()
   call assert_equal(expected, getline(2, '$'))
   call assert_equal('', output)
   close!
+endfunc
+
+func Test_python3_non_utf8_string()
+  smap <Esc>@ <A-@>
+  py3 vim.command('redir => _tmp_smaps | smap | redir END')
+  py3 vim.eval('_tmp_smaps').splitlines()
+  sunmap <Esc>@
+endfunc
+
+func Test_python3_fold_hidden_buffer()
+  CheckFeature folding
+
+  set fdm=expr fde=Fde(v:lnum)
+  let b:regex = '^'
+  func Fde(lnum)
+    let ld = [{}]
+    let lines = bufnr('%')->getbufline(1, '$')
+    let was_import = 0
+    for lnum in range(1, len(lines))
+      let line = lines[lnum]
+      call add(ld, {'a': b:regex})
+      let ld[lnum].foldexpr = was_import ? 1 : '>1'
+      let was_import = 1
+    endfor
+    return ld[a:lnum].foldexpr
+  endfunc
+
+  call setline(1, repeat([''], 15) + repeat(['from'], 3))
+  eval repeat(['x'], 17)->writefile('Xa.txt')
+  split Xa.txt
+  py3 import vim
+  py3 b = vim.current.buffer
+  py3 aaa = b[:]
+  hide
+  py3 b[:] = aaa
+
+  call delete('Xa.txt')
+  set fdm& fde&
+  delfunc Fde
+  bwipe! Xa.txt
 endfunc
 
 " vim: shiftwidth=2 sts=2 expandtab

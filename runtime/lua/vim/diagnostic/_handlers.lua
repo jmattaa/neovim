@@ -65,21 +65,11 @@ local diagnostic_attached_buffers = {}
 --- @param last integer
 local function restore_extmarks(bufnr, last)
   for ns, extmarks in pairs(diagnostic_cache_extmarks[bufnr]) do
-    local extmarks_current = api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })
-    local found = {} --- @type table<integer, true>
-
-    for _, extmark in ipairs(extmarks_current) do
-      -- nvim_buf_set_lines will move any extmark to the line after the last
-      -- nvim_buf_set_text will move any extmark to the last line
-      if extmark[2] ~= last + 1 then
-        found[extmark[1]] = true
-      end
-    end
-
     for _, extmark in ipairs(extmarks) do
-      if not found[extmark[1]] then
-        local opts = extmark[4]
-        --- @diagnostic disable-next-line: inject-field
+      local pos = api.nvim_buf_get_extmark_by_id(bufnr, ns, extmark[1], {})
+      -- Restore missing marks and marks moved past the changed lines.
+      if not pos[1] or pos[1] == last + 1 then
+        local opts = extmark[4] --[[@as vim.api.keyset.set_extmark]]
         opts.id = extmark[1]
         pcall(api.nvim_buf_set_extmark, bufnr, ns, extmark[2], extmark[3], opts)
       end
@@ -117,46 +107,8 @@ local function clear_extmarks(bufnr, namespace)
   end
 end
 
---- @param bufnr integer
---- @param fn fun()
---- @return integer?
-local function once_buf_loaded(bufnr, fn)
-  if api.nvim_buf_is_loaded(bufnr) then
-    fn()
-  else
-    return nvim_on('BufRead', nil, { buf = bufnr, once = true }, function()
-      fn()
-    end)
-  end
-end
-
---- @param autocmd_key string
---- @param ns vim.diagnostic.NS
-local function cleanup_show_autocmd(autocmd_key, ns)
-  if ns.user_data[autocmd_key] then
-    api.nvim_del_autocmd(ns.user_data[autocmd_key])
-    --- @type integer?
-    ns.user_data[autocmd_key] = nil
-  end
-end
-
---- @param autocmd_key string
---- @param ns vim.diagnostic.NS
---- @param bufnr integer
---- @param fn fun()
-local function show_once_loaded(autocmd_key, ns, bufnr, fn)
-  cleanup_show_autocmd(autocmd_key, ns)
-
-  --- @type integer?
-  ns.user_data[autocmd_key] = once_buf_loaded(bufnr, function()
-    --- @type integer?
-    ns.user_data[autocmd_key] = nil
-    fn()
-  end)
-end
-
 --- @param priority integer
---- @param opts? { severity_sort?: {reverse?:boolean} }
+--- @param opts? { severity_sort?: boolean|{reverse?:boolean} }
 --- @return fun(severity: vim.diagnostic.Severity): integer
 local function severity_to_extmark_priority(priority, opts)
   opts = opts or {}
@@ -194,48 +146,52 @@ function M.signs.show(namespace, bufnr, diagnostics, opts)
 
   local sopts = opts and opts.signs or {}
   local ns = diagnostic.get_namespace(namespace)
-  show_once_loaded('sign_show_autocmd', ns, bufnr, function()
-    -- 10 is the default sign priority when none is explicitly specified
-    local priority = sopts.priority or 10
-    local get_priority = severity_to_extmark_priority(priority, opts)
+  if not api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
 
-    if not ns.user_data.sign_ns then
-      ns.user_data.sign_ns =
-        api.nvim_create_namespace(string.format('nvim.%s.diagnostic.signs', ns.name))
+  -- 10 is the default sign priority when none is explicitly specified
+  local priority = sopts.priority or 10
+  local get_priority = severity_to_extmark_priority(priority, opts)
+
+  if not ns.user_data.sign_ns then
+    ns.user_data.sign_ns =
+      api.nvim_create_namespace(string.format('nvim.%s.diagnostic.signs', ns.name))
+  end
+
+  local text = {} --- @type table<vim.diagnostic.Severity|string, string>
+  for level in pairs(severity) do
+    if sopts.text and sopts.text[level] then
+      text[level] = sopts.text[level]
+    elseif type(level) == 'string' and not text[level] then
+      text[level] = level:sub(1, 1):upper()
     end
+  end
 
-    local text = {} --- @type table<vim.diagnostic.Severity|string, string>
-    for level in pairs(severity) do
-      if sopts.text and sopts.text[level] then
-        text[level] = sopts.text[level]
-      elseif type(level) == 'string' and not text[level] then
-        text[level] = level:sub(1, 1):upper()
-      end
+  local numhl = sopts.numhl or {}
+  local linehl = sopts.linehl or {}
+  local line_count = api.nvim_buf_line_count(bufnr)
+
+  for _, diagnostic0 in ipairs(diagnostics) do
+    if diagnostic0.lnum <= line_count then
+      local severity_name = (
+        severity --[[@as table<vim.diagnostic.Severity, vim.diagnostic.SeverityName>]]
+      )[diagnostic0.severity]
+      api.nvim_buf_set_extmark(bufnr, ns.user_data.sign_ns, diagnostic0.lnum, 0, {
+        sign_text = text[diagnostic0.severity] or text[severity_name] or 'U',
+        sign_hl_group = sign_highlight_map[diagnostic0.severity],
+        number_hl_group = numhl[diagnostic0.severity],
+        line_hl_group = linehl[diagnostic0.severity],
+        priority = get_priority(diagnostic0.severity),
+      })
     end
-
-    local numhl = sopts.numhl or {}
-    local linehl = sopts.linehl or {}
-    local line_count = api.nvim_buf_line_count(bufnr)
-
-    for _, diagnostic0 in ipairs(diagnostics) do
-      if diagnostic0.lnum <= line_count then
-        api.nvim_buf_set_extmark(bufnr, ns.user_data.sign_ns, diagnostic0.lnum, 0, {
-          sign_text = text[diagnostic0.severity] or text[severity[diagnostic0.severity]] or 'U',
-          sign_hl_group = sign_highlight_map[diagnostic0.severity],
-          number_hl_group = numhl[diagnostic0.severity],
-          line_hl_group = linehl[diagnostic0.severity],
-          priority = get_priority(diagnostic0.severity),
-        })
-      end
-    end
-  end)
+  end
 end
 
 --- @param namespace integer
 --- @param bufnr integer
 function M.signs.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
-  cleanup_show_autocmd('sign_show_autocmd', ns)
   if ns.user_data.sign_ns and api.nvim_buf_is_valid(bufnr) then
     api.nvim_buf_clear_namespace(bufnr, ns.user_data.sign_ns, 0, -1)
   end
@@ -256,16 +212,23 @@ function M.underline.show(namespace, bufnr, diagnostics, opts)
   bufnr = vim._resolve_bufnr(bufnr)
 
   local ns = diagnostic.get_namespace(namespace)
-  show_once_loaded('underline_show_autocmd', ns, bufnr, function()
-    if not ns.user_data.underline_ns then
-      ns.user_data.underline_ns =
-        api.nvim_create_namespace(string.format('nvim.%s.diagnostic.underline', ns.name))
-    end
+  if not api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
 
-    local underline_ns = ns.user_data.underline_ns
-    local get_priority = severity_to_extmark_priority(vim.hl.priorities.diagnostics, opts)
+  if not ns.user_data.underline_ns then
+    ns.user_data.underline_ns =
+      api.nvim_create_namespace(string.format('nvim.%s.diagnostic.underline', ns.name))
+  end
 
-    for _, diagnostic0 in ipairs(diagnostics) do
+  local underline_ns = ns.user_data.underline_ns
+  local get_priority = severity_to_extmark_priority(vim.hl.priorities.diagnostics, opts)
+
+  -- skip diagnostics with an out-of-range lnum.
+  local line_count = api.nvim_buf_line_count(bufnr)
+
+  for _, diagnostic0 in ipairs(diagnostics) do
+    if diagnostic0.lnum < line_count then
       local higroups = { underline_highlight_map[diagnostic0.severity] }
 
       if diagnostic0._tags then
@@ -289,16 +252,15 @@ function M.underline.show(namespace, bufnr, diagnostics, opts)
         { priority = get_priority(diagnostic0.severity) }
       )
     end
+  end
 
-    save_extmarks(underline_ns, bufnr)
-  end)
+  save_extmarks(underline_ns, bufnr)
 end
 
 --- @param namespace integer
 --- @param bufnr integer
 function M.underline.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
-  cleanup_show_autocmd('underline_show_autocmd', ns)
   if ns.user_data.underline_ns then
     clear_extmarks(bufnr, ns.user_data.underline_ns)
   end
@@ -388,6 +350,40 @@ local function render_virtual_text(namespace, bufnr, diagnostics, opts)
   end
 end
 
+---Allows to perform actions **only** within CursorHold.
+---@param buf integer
+---@param augroup integer
+---@param on_hold fun() # action to be made on CursorHold
+---@param on_move fun() # action to be made on CursorMoved, usually a cleanup after `on_hold`
+local function on_line_hold(buf, augroup, on_hold, on_move)
+  local hold_line = -1
+
+  nvim_on('CursorHold', augroup, { buf = buf }, function()
+    on_hold()
+
+    local current_line = api.nvim_win_get_cursor(0)[1]
+    if current_line == hold_line then
+      return
+    end
+
+    hold_line = current_line
+
+    -- CursorHold can fire multiple times if LSP still resolves diagnostics.
+    api.nvim_clear_autocmds({ event = 'CursorMoved', buf = buf, group = augroup })
+    nvim_on('CursorMoved', augroup, { buf = buf }, function()
+      local move_line = api.nvim_win_get_cursor(0)[1]
+      if move_line ~= hold_line then
+        on_move()
+        hold_line = -1
+        return true
+      end
+    end)
+  end)
+  -- When first loading a buffer CursorHold is emitted before this fn is executed.
+  -- So retriggering it once to have proper initial render.
+  api.nvim_exec_autocmds('CursorHold', { buf = buf, group = augroup })
+end
+
 M.virtual_text = {}
 
 --- @param namespace integer
@@ -404,48 +400,57 @@ function M.virtual_text.show(namespace, bufnr, diagnostics, opts)
   local vopts = opts and opts.virtual_text or {}
 
   local ns = diagnostic.get_namespace(namespace)
-  show_once_loaded('virtual_text_show_autocmd', ns, bufnr, function()
-    if vopts.format then
-      diagnostics = diagnostic_shared.reformat_diagnostics(vopts.format, diagnostics)
-    end
+  if not api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
 
-    if
-      vopts.source and (vopts.source ~= 'if_many' or diagnostic_shared.count_sources(bufnr) > 1)
-    then
-      diagnostics = diagnostic_shared.prefix_source(diagnostics)
-    end
+  if vopts.format then
+    diagnostics = diagnostic_shared.reformat_diagnostics(vopts.format, diagnostics)
+  end
 
-    if not ns.user_data.virt_text_ns then
-      ns.user_data.virt_text_ns =
-        api.nvim_create_namespace(string.format('nvim.%s.diagnostic.virtual_text', ns.name))
-    end
-    if not ns.user_data.virt_text_augroup then
-      ns.user_data.virt_text_augroup = api.nvim_create_augroup(
-        string.format('nvim.%s.diagnostic.virt_text', ns.name),
-        { clear = true }
-      )
-    end
+  if vopts.source and (vopts.source ~= 'if_many' or diagnostic_shared.count_sources(bufnr) > 1) then
+    diagnostics = diagnostic_shared.prefix_source(diagnostics)
+  end
 
-    api.nvim_clear_autocmds({ group = ns.user_data.virt_text_augroup, buf = bufnr })
+  if not ns.user_data.virt_text_ns then
+    ns.user_data.virt_text_ns =
+      api.nvim_create_namespace(string.format('nvim.%s.diagnostic.virtual_text', ns.name))
+  end
+  if not ns.user_data.virt_text_augroup then
+    ns.user_data.virt_text_augroup = api.nvim_create_augroup(
+      string.format('nvim.%s.diagnostic.virt_text', ns.name),
+      { clear = true }
+    )
+  end
 
-    local line_diagnostics = diagnostic_shared.diagnostic_lines(diagnostics, true)
+  api.nvim_clear_autocmds({ group = ns.user_data.virt_text_augroup, buf = bufnr })
 
-    if vopts.current_line ~= nil then
-      nvim_on('CursorMoved', ns.user_data.virt_text_augroup, { buf = bufnr }, function()
+  local line_diagnostics = diagnostic_shared.diagnostic_lines(diagnostics, true)
+
+  if vopts.current_line ~= nil then
+    on_line_hold(bufnr, ns.user_data.virt_text_augroup, function()
+      render_virtual_text(ns.user_data.virt_text_ns, bufnr, line_diagnostics, vopts)
+    end, function()
+      if vopts.current_line then
+        clear_extmarks(bufnr, ns.user_data.virt_text_ns)
+      else
+        local saved_current_line = vopts.current_line
+        vopts.current_line = nil
         render_virtual_text(ns.user_data.virt_text_ns, bufnr, line_diagnostics, vopts)
-      end)
-    end
-
+        vopts.current_line = saved_current_line
+      end
+    end)
+  else
     render_virtual_text(ns.user_data.virt_text_ns, bufnr, line_diagnostics, vopts)
-    save_extmarks(ns.user_data.virt_text_ns, bufnr)
-  end)
+  end
+
+  save_extmarks(ns.user_data.virt_text_ns, bufnr)
 end
 
 --- @param namespace integer
 --- @param bufnr integer
 function M.virtual_text.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
-  cleanup_show_autocmd('virtual_text_show_autocmd', ns)
   if ns.user_data.virt_text_ns then
     clear_extmarks(bufnr, ns.user_data.virt_text_ns)
     if api.nvim_buf_is_valid(bufnr) then
@@ -470,7 +475,8 @@ end
 --- @param namespace integer
 --- @param bufnr integer
 --- @param diagnostics vim.Diagnostic[]
-local function render_virtual_lines(namespace, bufnr, diagnostics)
+--- @param opts vim.diagnostic.Opts.VirtualLines
+local function render_virtual_lines(namespace, bufnr, diagnostics, opts)
   table.sort(diagnostics, function(d1, d2)
     return diagnostic_shared.diagnostic_cmp(d1, d2, 'lnum', false)
   end)
@@ -541,15 +547,15 @@ local function render_virtual_lines(namespace, bufnr, diagnostics)
     -- Note that we read in the order opposite to insertion.
     for i = #stack, 1, -1 do
       if stack[i][1] == ElementType.Diagnostic then
-        local diagnostic0 = stack[i][2]
+        local diagnostic0 = stack[i][2] --[[@as vim.Diagnostic]]
         local left = {} --- @type [string, string]
         local overlap = false
         local multi = false
 
         -- Iterate the stack for this line to find elements on the left.
         for j = 1, i - 1 do
-          local element_type = stack[j][1]
-          local data = stack[j][2]
+          local element = assert(stack[j])
+          local element_type, data = element[1], element[2]
           if element_type == ElementType.Space then
             if multi then
               --- @cast data string
@@ -562,7 +568,7 @@ local function render_virtual_lines(namespace, bufnr, diagnostics)
             end
           elseif element_type == ElementType.Diagnostic then
             -- If an overlap follows this line, don't add an extra column.
-            if stack[j + 1][1] ~= ElementType.Overlap then
+            if assert(stack[j + 1])[1] ~= ElementType.Overlap then
               table.insert(left, { chars.vertical, virtual_lines_highlight_map[data.severity] })
             end
             overlap = false
@@ -628,7 +634,7 @@ local function render_virtual_lines(namespace, bufnr, diagnostics)
     end
 
     api.nvim_buf_set_extmark(bufnr, namespace, line_anchor[lnum] or lnum, 0, {
-      virt_lines_overflow = 'scroll',
+      virt_lines_overflow = opts.overflow or 'auto',
       virt_lines = virt_lines,
     })
   end
@@ -660,54 +666,55 @@ function M.virtual_lines.show(namespace, bufnr, diagnostics, opts)
   local vopts = opts and opts.virtual_lines or {}
 
   local ns = diagnostic.get_namespace(namespace)
-  show_once_loaded('virtual_lines_show_autocmd', ns, bufnr, function()
-    if not ns.user_data.virt_lines_ns then
-      ns.user_data.virt_lines_ns =
-        api.nvim_create_namespace(string.format('nvim.%s.diagnostic.virtual_lines', ns.name))
-    end
-    if not ns.user_data.virt_lines_augroup then
-      ns.user_data.virt_lines_augroup = api.nvim_create_augroup(
-        string.format('nvim.%s.diagnostic.virt_lines', ns.name),
-        { clear = true }
-      )
-    end
+  if not api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
 
-    api.nvim_clear_autocmds({ group = ns.user_data.virt_lines_augroup, buf = bufnr })
+  if not ns.user_data.virt_lines_ns then
+    ns.user_data.virt_lines_ns =
+      api.nvim_create_namespace(string.format('nvim.%s.diagnostic.virtual_lines', ns.name))
+  end
+  if not ns.user_data.virt_lines_augroup then
+    ns.user_data.virt_lines_augroup = api.nvim_create_augroup(
+      string.format('nvim.%s.diagnostic.virt_lines', ns.name),
+      { clear = true }
+    )
+  end
 
-    diagnostics =
-      diagnostic_shared.reformat_diagnostics(vopts.format or format_virtual_lines, diagnostics)
+  api.nvim_clear_autocmds({ group = ns.user_data.virt_lines_augroup, buf = bufnr })
 
-    if vopts.current_line == true then
-      -- Create a mapping from line -> diagnostics so that we can quickly get the
-      -- diagnostics we need when the cursor line doesn't change.
-      local line_diagnostics = diagnostic_shared.diagnostic_lines(diagnostics, true)
-      nvim_on('CursorMoved', ns.user_data.virt_lines_augroup, { buf = bufnr }, function()
-        render_virtual_lines(
-          ns.user_data.virt_lines_ns,
-          bufnr,
-          diagnostic_shared.diagnostics_at_cursor(line_diagnostics)
-        )
-      end)
+  diagnostics =
+    diagnostic_shared.reformat_diagnostics(vopts.format or format_virtual_lines, diagnostics)
 
-      -- Also show diagnostics for the current line before the first CursorMoved event.
+  if vopts.source and (vopts.source ~= 'if_many' or diagnostic_shared.count_sources(bufnr) > 1) then
+    diagnostics = diagnostic_shared.prefix_source(diagnostics)
+  end
+
+  if vopts.current_line == true then
+    -- Create a mapping from line -> diagnostics so that we can quickly get the
+    -- diagnostics we need when the cursor line doesn't change.
+    local line_diagnostics = diagnostic_shared.diagnostic_lines(diagnostics, true)
+    on_line_hold(bufnr, ns.user_data.virt_lines_augroup, function()
       render_virtual_lines(
         ns.user_data.virt_lines_ns,
         bufnr,
-        diagnostic_shared.diagnostics_at_cursor(line_diagnostics)
+        diagnostic_shared.diagnostics_at_cursor(line_diagnostics),
+        vopts
       )
-    else
-      render_virtual_lines(ns.user_data.virt_lines_ns, bufnr, diagnostics)
-    end
+    end, function()
+      clear_extmarks(bufnr, ns.user_data.virt_lines_ns)
+    end)
+  else
+    render_virtual_lines(ns.user_data.virt_lines_ns, bufnr, diagnostics, vopts)
+  end
 
-    save_extmarks(ns.user_data.virt_lines_ns, bufnr)
-  end)
+  save_extmarks(ns.user_data.virt_lines_ns, bufnr)
 end
 
 --- @param namespace integer
 --- @param bufnr integer
 function M.virtual_lines.hide(namespace, bufnr)
   local ns = diagnostic.get_namespace(namespace)
-  cleanup_show_autocmd('virtual_lines_show_autocmd', ns)
   if ns.user_data.virt_lines_ns then
     clear_extmarks(bufnr, ns.user_data.virt_lines_ns)
     if api.nvim_buf_is_valid(bufnr) then

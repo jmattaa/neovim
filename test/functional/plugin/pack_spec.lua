@@ -1,22 +1,34 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
+local describe, it, before_each, after_each, setup, teardown =
+  t.describe, t.it, t.before_each, t.after_each, t.setup, t.teardown
 local skip_integ = os.getenv('NVIM_TEST_INTEG') ~= '1'
 
 local api = n.api
 local fn = n.fn
 
 local eq = t.eq
+local eq_partial = t.eq_partial
 local matches = t.matches
 local pcall_err = t.pcall_err
 local exec_lua = n.exec_lua
 
 -- Helpers ====================================================================
--- Installed plugins ----------------------------------------------------------
-
+-- Paths ----------------------------------------------------------------------
 local function pack_get_dir()
   return vim.fs.joinpath(fn.stdpath('data'), 'site', 'pack', 'core', 'opt')
 end
+
+local function get_lock_path()
+  return vim.fs.joinpath(fn.stdpath('config'), 'nvim-pack-lock.json')
+end
+
+local function get_other_lock_path()
+  return vim.fs.joinpath(fn.stdpath('state'), 'test-pack-lock')
+end
+
+-- Installed plugins ----------------------------------------------------------
 
 local function pack_get_plug_path(plug_name)
   return vim.fs.joinpath(pack_get_dir(), plug_name)
@@ -53,26 +65,6 @@ local function repo_write_file(repo_name, rel_path, text, no_dedent, append)
   t.write_file(path, text, no_dedent, append)
 end
 
---- @return vim.SystemCompleted
-local function system_sync(cmd, opts)
-  return exec_lua(function()
-    local obj = vim.system(cmd, opts)
-
-    if opts and opts.timeout then
-      -- Minor delay before calling wait() so the timeout uv timer can have a headstart over the
-      -- internal call to vim.wait() in wait().
-      vim.wait(10)
-    end
-
-    local res = obj:wait()
-
-    -- Check the process is no longer running
-    assert(not vim.api.nvim_get_proc(obj.pid), 'process still exists')
-
-    return res
-  end)
-end
-
 local function git_cmd(cmd, repo_name)
   local git_cmd_prefix = {
     'git',
@@ -89,7 +81,7 @@ local function git_cmd(cmd, repo_name)
   cmd = vim.list_extend(git_cmd_prefix, cmd)
   local cwd = repo_get_path(repo_name)
   local sys_opts = { cwd = cwd, text = true, clear_env = true }
-  local out = system_sync(cmd, sys_opts)
+  local out = n.system_sync(cmd, sys_opts)
   if out.code ~= 0 then
     error(out.stderr)
   end
@@ -118,7 +110,9 @@ local function git_get_hash(rev, repo_name)
 end
 
 local function git_get_short_hash(rev, repo_name)
-  return git_cmd({ 'rev-list', '-1', '--abbrev-commit', rev }, repo_name)
+  -- Pin `--abbrev`. Git's default abbrev differs across environments, which would shift the
+  -- hard-coded column alignment and LSP link positions in the confirmation-buffer tests.
+  return git_cmd({ 'rev-list', '-1', '--abbrev=7', '--abbrev-commit', rev }, repo_name)
 end
 
 -- Common test repos ----------------------------------------------------------
@@ -260,6 +254,63 @@ function repos_setup.with_subs()
   git_add_commit('Second commit for "with_subs"', 'with_subs')
 end
 
+function repos_setup.with_manifest()
+  init_test_repo('manifest')
+
+  repo_write_file('manifest', 'lua/manifest.lua', 'return "manifest init"')
+
+  local manifest_tbl = {
+    name = 'plug',
+    description = 'Nvim plugin',
+    engine = { nvim = '>=0.12.0', vim = '>=9.1.0' },
+    -- Should handle both `*.lua` and `*.vim` files
+    scripts = {
+      install = 'scripts/install.lua',
+      preupdate = 'scripts/preupdate.vim',
+      update = 'scripts/update.lua',
+      preuninstall = 'scirpts/preuninstall.vim',
+    },
+  }
+  repo_write_file('manifest', 'pkg.json', vim.json.encode(manifest_tbl))
+
+  -- Create scripts that use Lua module from the same plugin
+  local hook_module_text = [[
+    return {
+      hook = function(script_name)
+        -- NOTE: share the log with the one used for watching events to test
+        -- relative order of events and script
+        _G.event_log = _G.event_log or {}
+        local rtp = vim.api.nvim_list_runtime_paths()
+        local data = { kind = script_name, cwd = vim.fs.normalize(vim.uv.cwd()), rtp = rtp }
+        table.insert(_G.event_log, { event = 'script', data = data })
+
+        -- Should handle errors during script execution
+        error('Error in ' .. script_name .. ' script')
+      end
+    }
+  ]]
+  repo_write_file('manifest', 'lua/manifest-hook.lua', hook_module_text)
+
+  for name, script_path in pairs(manifest_tbl.scripts) do
+    local text = ("require('manifest-hook').hook('%s')"):format(name)
+    if vim.endswith(script_path, '.vim') then
+      text = 'lua << EOF\n' .. text .. '\nEOF'
+    end
+    repo_write_file('manifest', script_path, text)
+  end
+
+  git_add_commit('Initial commit', 'manifest')
+
+  -- Add extra branch to test script execution in `vim.pack.update()`
+  git_cmd({ 'checkout', '-b', 'other-branch' }, 'manifest')
+  repo_write_file('manifest', 'lua/manifest.lua', 'return "manifest other-branch"')
+  local other_script = "_G.other_script = true\nrequire('manifest-hook').hook('update')"
+  repo_write_file('manifest', 'scripts/update.lua', other_script)
+  git_add_commit('Other commit', 'manifest')
+
+  git_cmd({ 'checkout', 'main' }, 'manifest')
+end
+
 -- Utility --------------------------------------------------------------------
 
 --- Execute `vim.pack.add()` inside `testnvim` instance
@@ -280,26 +331,36 @@ local function watch_events(event)
   end)
 end
 
---- @param log table[]
-local function make_find_packchanged(log)
-  --- @param suffix string
-  return function(suffix, kind, name, version, active, user_data)
-    local path = pack_get_plug_path(name)
-    local spec = { name = name, src = repos_src[name], version = version, data = user_data }
-    local data = { active = active, kind = kind, path = path, spec = spec }
-    local entry = { event = 'PackChanged' .. suffix, match = vim.fs.abspath(path), data = data }
+local function assert_no_usage()
+  eq(true, vim.uv.fs_stat(pack_get_dir()) == nil)
+  eq(true, vim.uv.fs_stat(get_lock_path()) == nil)
+  local opt_packlockfile = api.nvim_get_option_value('packlockfile', { scope = 'global' })
+  eq(true, vim.uv.fs_stat(opt_packlockfile) == nil)
+end
 
-    local res = 0
-    for i, tbl in ipairs(log) do
-      if vim.deep_equal(tbl, entry) then
-        res = i
-        break
-      end
-    end
-    eq(true, res > 0)
-
-    return res
+--- Input is array of  { suffix, kind, name, version, active, user_data }
+--- @param log_compact ([string,string,string,string,boolean,any])[]
+local function assert_packchanged(log_compact)
+  local log = exec_lua('return _G.event_log')
+  local expected = {} --- @type table[]
+  for i, l in ipairs(log_compact) do
+    local path = pack_get_plug_path(l[3])
+    local spec = { name = l[3], src = repos_src[l[3]], version = l[4], data = l[6] }
+    local data = { active = l[5], kind = l[2], path = path, spec = spec }
+    expected[i] = { event = 'PackChanged' .. l[1], match = vim.fs.abspath(path), data = data }
   end
+  eq(expected, log)
+end
+
+local function assert_manifest_scripts(plug_path, ref_log_trimmed)
+  -- Should be sourced in particular order relative to `PackChanged` events
+  local log_trimmed = {} --- @type table[]
+  for i, tbl in ipairs(exec_lua('return _G.event_log')) do
+    local rtp_has_plug = tbl.data.rtp and vim.tbl_contains(tbl.data.rtp, plug_path) or nil
+    local kind, cwd = tbl.data.kind, tbl.data.cwd
+    log_trimmed[i] = { event = tbl.event, kind = kind, cwd = cwd, rtp_has_plug = rtp_has_plug }
+  end
+  eq(ref_log_trimmed, log_trimmed)
 end
 
 local function track_nvim_echo()
@@ -314,9 +375,20 @@ local function track_nvim_echo()
   end)
 end
 
-local function assert_progress_report(action, step_names)
-  -- NOTE: Assume that `nvim_echo` mocked log has only progress report messages
-  local echo_log = exec_lua('return _G.echo_log') ---@type table[]
+local function is_in_echo_log(chunk_substring, chunk_hl)
+  ---@diagnostic disable-next-line: no-unknown
+  for _, msg in ipairs(exec_lua('return _G.echo_log')) do
+    local chunk = msg[1][1] --- @type [string, string]
+    if chunk[1]:find(chunk_substring, 0, true) and chunk[2] == chunk_hl then
+      return true
+    end
+  end
+  return false
+end
+
+--- @param echo_log table[]?
+local function assert_progress_report(echo_log, action, step_names)
+  echo_log = echo_log or exec_lua('return _G.echo_log')
   local n_steps = #step_names
   eq(n_steps + 2, #echo_log)
 
@@ -338,12 +410,12 @@ local function assert_progress_report(action, step_names)
     steps_seen[step] = true
 
     -- Should not add intermediate progress report to history
-    eq(echo_args[2], false)
+    eq(false, echo_args[2])
 
     -- Should update a single message by its id (computed after first call)
     progress.id = progress.id or echo_args[3].id ---@type integer
     progress.percent = math.floor(100 * i / n_steps)
-    eq(echo_args[3], progress)
+    eq(progress, echo_args[3])
   end
 
   -- Should report all steps
@@ -389,10 +461,6 @@ local function is_jit()
   return exec_lua('return package.loaded.jit ~= nil')
 end
 
-local function get_lock_path()
-  return vim.fs.joinpath(fn.stdpath('config'), 'nvim-pack-lock.json')
-end
-
 --- @return {plugins:table<string, {rev:string, src:string, version?:string}>}
 local function get_lock_tbl()
   return vim.json.decode(fn.readblob(get_lock_path()))
@@ -415,6 +483,7 @@ describe('vim.pack', function()
   after_each(function()
     local pack_dir = pack_get_dir()
     local lock_path = get_lock_path()
+    local other_lock_path = get_other_lock_path()
     local log_path = vim.fs.joinpath(fn.stdpath('log'), 'nvim-pack.log')
 
     -- Wait for neovim to close before removing directories so it can release
@@ -424,6 +493,7 @@ describe('vim.pack', function()
 
     n.rmdir(pack_dir)
     pcall(vim.fs.rm, lock_path, { force = true })
+    pcall(vim.fs.rm, other_lock_path, { force = true })
     pcall(vim.fs.rm, log_path, { force = true })
   end)
 
@@ -438,11 +508,12 @@ describe('vim.pack', function()
 
       watch_events({ 'PackChanged' })
       vim_pack_add({ repos_src.basic })
-      eq(exec_lua('return #_G.event_log'), 0)
+      eq(0, exec_lua('return #_G.event_log'))
 
       -- Should not create redundant stash entry
       local basic_path = pack_get_plug_path('basic')
-      local stash_list = system_sync({ 'git', 'stash', 'list' }, { cwd = basic_path }).stdout or ''
+      local stash_list = n.system_sync({ 'git', 'stash', 'list' }, { cwd = basic_path }).stdout
+        or ''
       eq('', stash_list)
     end)
 
@@ -470,6 +541,9 @@ describe('vim.pack', function()
       eq(false, pack_exists('basic'))
       eq(false, pack_exists('defbranch'))
       eq({ plugins = {} }, get_lock_tbl())
+      -- - Yet the plugin directory should be created as `vim.pack` is used
+      --   (matters for `:che vim.pack`)
+      eq(true, vim.uv.fs_stat(pack_get_dir()) ~= nil)
 
       local confirm_msg_lines = ([[
         These plugins will be installed:
@@ -493,6 +567,7 @@ describe('vim.pack', function()
       vim_pack_add({ repos_src.basic })
       eq(false, pack_exists('basic'))
       eq({ plugins = {} }, get_lock_tbl())
+      eq(true, vim.uv.fs_stat(pack_get_dir()) ~= nil)
 
       -- Should ask for confirm twice: during lockfile sync and inside
       -- `vim.pack.add()` (i.e. not confirming during lockfile sync has
@@ -640,10 +715,13 @@ describe('vim.pack', function()
       mock_confirm(1)
       -- Should use revision from lockfile (pointing at latest 'feat-branch'
       -- commit) and not use latest `main` commit. Although should report
-      -- `version = 'main'` inside event data to preserve user input as much as possible.
+      -- `version = 'main'` inside event data and write it to the lockfile as
+      -- to preserve user input as much as possible.
       -- Should also preserve `data` field in event data.
       vim_pack_add({ { src = repos_src.basic, version = 'main', data = { 'd' } } })
       pack_assert_content('basic', 'return "basic feat-branch"')
+      ref_lockfile.plugins.basic.version = "'main'"
+      eq(ref_lockfile, get_lock_tbl())
 
       local confirm_log = exec_lua('return _G.confirm_log')
       eq(1, #confirm_log)
@@ -653,16 +731,13 @@ describe('vim.pack', function()
       eq(true, pack_exists('defbranch'))
       eq(false, exec_lua('return pcall(require, "defbranch")'))
 
-      -- Should trigger `kind=install` events
-      local log = exec_lua('return _G.event_log')
-      local find_event = make_find_packchanged(log)
-      local installpre_basic = find_event('Pre', 'install', 'basic', 'main', false, { 'd' })
-      local installpre_defbranch = find_event('Pre', 'install', 'defbranch', nil, false)
-      local install_basic = find_event('', 'install', 'basic', 'main', false, { 'd' })
-      local install_defbranch = find_event('', 'install', 'defbranch', nil, false)
-      eq(4, #log)
-      eq(true, installpre_basic < install_basic)
-      eq(true, installpre_defbranch < install_defbranch)
+      -- Should trigger `kind=install` events in a pre-defined order
+      assert_packchanged({
+        { 'Pre', 'install', 'basic', 'main', false, { 'd' } },
+        { 'Pre', 'install', 'defbranch', nil, false },
+        { '', 'install', 'basic', 'main', false, { 'd' } },
+        { '', 'install', 'defbranch', nil, false },
+      })
 
       -- Running `update()` should still update to use `main`
       exec_lua(function()
@@ -682,9 +757,16 @@ describe('vim.pack', function()
       pcall_err(vim_pack_add, { repos_src.basic, 1 })
       eq(true, pack_exists('basic'))
       eq(true, pack_exists('defbranch'))
+
+      -- Direct install from the lockfile should not write to it
+      n.rmdir(pack_get_dir())
+      n.clear()
+      local lockfile_fs_stat = vim.uv.fs_stat(get_lock_path())
+      vim_pack_add({})
+      eq(lockfile_fs_stat.mtime, vim.uv.fs_stat(get_lock_path()).mtime)
     end)
 
-    it('handles lockfile during install errors', function()
+    it('handles lockfile during regular install errors', function()
       local repo_not_exist = 'file://' .. repo_get_path('does-not-exist')
       pcall_err(exec_lua, function()
         vim.pack.add({
@@ -704,6 +786,19 @@ describe('vim.pack', function()
         },
       }
       eq(ref_lockfile, get_lock_tbl())
+    end)
+
+    it('handles lockfile during lockfile sync errors', function()
+      local bad_lockfile = { plugins = { basic = { rev = '1234', src = 'does-not-exist' } } }
+      local lockfile_text = vim.json.encode(bad_lockfile, { indent = '  ', sort_keys = true })
+      fn.writefile(vim.split(lockfile_text, '\n'), get_lock_path())
+
+      vim_pack_add({})
+      matches('`basic`.*fatal', n.exec_capture('messages'))
+      -- Should update lockfile content to be aligned with what's on the disk
+      eq(get_lock_tbl(), { plugins = {} })
+      eq(false, pack_exists('basic'))
+      eq(exec_lua('return vim.pack.get()'), {})
     end)
 
     it('regenerates manually deleted lockfile', function()
@@ -786,6 +881,29 @@ describe('vim.pack', function()
       assert()
     end)
 
+    it("respects 'packlockfile'", function()
+      local other_lock_path = get_other_lock_path()
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+      exec_lua(function()
+        vim.pack.add({ repos_src.basic })
+      end)
+      local ref_lockfile = {
+        plugins = {
+          basic = { rev = git_get_hash('main', 'basic'), src = repos_src.basic },
+        },
+      }
+      eq(ref_lockfile, vim.json.decode(fn.readblob(other_lock_path)))
+      eq(false, vim.uv.fs_stat(get_lock_path()) ~= nil)
+
+      n.clear()
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+      exec_lua(function()
+        vim.pack.add({ { src = repos_src.basic, version = 'feat-branch' } })
+      end)
+      ref_lockfile.plugins.basic.version = "'feat-branch'"
+      eq(ref_lockfile, vim.json.decode(fn.readblob(other_lock_path)))
+    end)
+
     it('removes unrepairable corrupted data and plugins', function()
       vim_pack_add({ repos_src.basic, repos_src.defbranch, repos_src.semver, repos_src.helptags })
 
@@ -832,7 +950,7 @@ describe('vim.pack', function()
 
       eq('basic feat-branch', out)
 
-      local rtp = vim.tbl_map(t.fix_slashes, api.nvim_list_runtime_paths())
+      local rtp = api.nvim_list_runtime_paths()
       local plug_path = pack_get_plug_path('basic')
       local after_dir = vim.fs.joinpath(plug_path, 'after')
       eq(true, vim.tbl_contains(rtp, plug_path))
@@ -857,7 +975,7 @@ describe('vim.pack', function()
     end)
 
     it('can install from the Internet', function()
-      t.skip(skip_integ, 'NVIM_TEST_INTEG not set: skipping network integration test')
+      t.skip(skip_integ, 'NVIM_TEST_INTEG not set (network integration test)')
       vim_pack_add({ 'https://github.com/neovim/nvim-lspconfig' })
       eq(true, exec_lua('return pcall(require, "lspconfig")'))
     end)
@@ -920,26 +1038,45 @@ describe('vim.pack', function()
     it('shows progress report during installation', function()
       track_nvim_echo()
       vim_pack_add({ repos_src.basic, repos_src.defbranch })
-      assert_progress_report('Installing plugins', { 'basic', 'defbranch' })
+      assert_progress_report(nil, 'Installing plugins', { 'basic', 'defbranch' })
     end)
 
     it('triggers relevant events', function()
       watch_events({ 'PackChangedPre', 'PackChanged' })
 
       -- Should provide event-data respecting manual `version` without inferring default
-      vim_pack_add({ { src = repos_src.basic, version = 'feat-branch' }, repos_src.defbranch })
+      -- Should order events as they were supplied in `vim.pack.add`
+      vim_pack_add({ repos_src.defbranch, { src = repos_src.basic, version = 'feat-branch' } })
+      assert_packchanged({
+        { 'Pre', 'install', 'defbranch', nil, false },
+        { 'Pre', 'install', 'basic', 'feat-branch', false },
+        { '', 'install', 'defbranch', nil, false },
+        { '', 'install', 'basic', 'feat-branch', false },
+      })
+    end)
 
-      local log = exec_lua('return _G.event_log')
-      local find_event = make_find_packchanged(log)
-      local installpre_basic = find_event('Pre', 'install', 'basic', 'feat-branch', false)
-      local installpre_defbranch = find_event('Pre', 'install', 'defbranch', nil, false)
-      local install_basic = find_event('', 'install', 'basic', 'feat-branch', false)
-      local install_defbranch = find_event('', 'install', 'defbranch', nil, false)
-      eq(4, #log)
+    it('sources relevant manifest scripts', function()
+      watch_events({ 'PackChangedPre', 'PackChanged' })
+      track_nvim_echo()
+      local cwd = fn.getcwd()
+      exec_lua(function()
+        vim.pack.add({ repos_src.manifest }, { load = function() end })
+      end)
 
-      -- NOTE: There is no guaranteed installation order among separate plugins (as it is async)
-      eq(true, installpre_basic < install_basic)
-      eq(true, installpre_defbranch < install_defbranch)
+      -- Should not have side effects after executing script in special context
+      eq(cwd, fn.getcwd())
+      local plug_path = pack_get_plug_path('manifest')
+      eq(false, vim.tbl_contains(api.nvim_list_runtime_paths(), plug_path))
+
+      -- Should execute script in special context after triggering events
+      assert_manifest_scripts(plug_path, {
+        { event = 'PackChangedPre', kind = 'install' },
+        { event = 'PackChanged', kind = 'install' },
+        { event = 'script', kind = 'install', cwd = plug_path, rtp_has_plug = true },
+      })
+
+      -- Should warn on errors during script execution
+      eq(true, is_in_echo_log('Error in install script', 'WarningMsg'))
     end)
 
     it('recognizes several `version` types', function()
@@ -976,7 +1113,7 @@ describe('vim.pack', function()
         eq(ref, out)
 
         -- Should add necessary directories to runtimepath regardless of `opts.load`
-        local rtp = vim.tbl_map(t.fix_slashes, api.nvim_list_runtime_paths())
+        local rtp = api.nvim_list_runtime_paths()
         local plug_path = pack_get_plug_path('plugin % dirs')
         local after_dir = vim.fs.joinpath(plug_path, 'after')
         eq(true, vim.tbl_contains(rtp, plug_path))
@@ -1109,12 +1246,16 @@ describe('vim.pack', function()
     it('is not affected by special environment variables', function()
       fn.setenv('GIT_WORK_TREE', t.paths.test_source_path)
       fn.setenv('GIT_DIR', vim.fs.joinpath(t.paths.test_source_path, '.git'))
+      local index_path = vim.fs.joinpath(repo_get_path('defbranch'), '.git', 'index')
+      local index = fn.readblob(index_path)
+      fn.setenv('GIT_INDEX_FILE', index_path)
       local ref_environ = fn.environ()
 
       vim_pack_add({ repos_src.basic })
       eq('basic main', exec_lua('return require("basic")'))
 
       eq(ref_environ, fn.environ())
+      eq(index, fn.readblob(index_path))
     end)
 
     it('validates input', function()
@@ -1178,6 +1319,13 @@ describe('vim.pack', function()
       })
       n.clear()
 
+      -- Pin git's short-hash length so the confirmation buffer's `%h` columns are deterministic.
+      exec_lua([[
+        vim.env.GIT_CONFIG_COUNT = '1'
+        vim.env.GIT_CONFIG_KEY_0 = 'core.abbrev'
+        vim.env.GIT_CONFIG_VALUE_0 = '7'
+      ]])
+
       -- Mock remote repo update
       -- - Force push
       repo_write_file('fetch', 'lua/fetch.lua', 'return "fetch new"')
@@ -1220,13 +1368,13 @@ describe('vim.pack', function()
         -- Buffer should be special and shown in a separate tabpage
         eq(2, #api.nvim_list_tabpages())
         eq(2, fn.tabpagenr())
-        eq(api.nvim_get_option_value('filetype', {}), 'nvim-pack')
-        eq(api.nvim_get_option_value('modifiable', {}), false)
-        eq(api.nvim_get_option_value('buftype', {}), 'acwrite')
+        eq('nvim-pack', api.nvim_get_option_value('filetype', {}))
+        eq(false, api.nvim_get_option_value('modifiable', {}))
+        eq('acwrite', api.nvim_get_option_value('buftype', {}))
         local confirm_bufnr = api.nvim_get_current_buf()
         local confirm_winnr = api.nvim_get_current_win()
         local confirm_tabpage = api.nvim_get_current_tabpage()
-        eq(api.nvim_buf_get_name(0), 'nvim-pack://confirm#' .. confirm_bufnr)
+        eq('nvim-pack://confirm#' .. confirm_bufnr, api.nvim_buf_get_name(0))
 
         -- Adjust lines for a more robust screenshot testing
         local fetch_src = repos_src.fetch
@@ -1467,10 +1615,10 @@ describe('vim.pack', function()
 
         local fetch_src = repos_src.fetch
         local fetch_path = pack_get_plug_path('fetch')
-        local fetch_path_uri = vim.uri_from_fname(fetch_path)
+        local fetch_path_uri = vim.uri.from_fname(fetch_path)
         local semver_src = repos_src.semver
         local semver_path = pack_get_plug_path('semver')
-        local semver_path_uri = vim.uri_from_fname(semver_path)
+        local semver_path_uri = vim.uri.from_fname(semver_path)
 
         -- With `file://` sources it can only return "Path:" and "Source:" links
         local ref_file_links = {
@@ -1513,24 +1661,14 @@ describe('vim.pack', function()
         -- textDocument/documentSymbol
         exec_lua('vim.pack.update()')
         exec_lua('vim.lsp.buf.document_symbol()')
-        local loclist = vim.tbl_map(function(x) --- @param x table
-          return {
-            lnum = x.lnum, --- @type integer
-            col = x.col, --- @type integer
-            end_lnum = x.end_lnum, --- @type integer
-            end_col = x.end_col, --- @type integer
-            text = x.text, --- @type string
-          }
-        end, fn.getloclist(0))
-        local ref_loclist = {
+        eq_partial({
           { lnum = 1, col = 1, end_lnum = 9, end_col = 1, text = '[Namespace] Error' },
           { lnum = 3, col = 1, end_lnum = 9, end_col = 1, text = '[Module] defbranch' },
           { lnum = 9, col = 1, end_lnum = 22, end_col = 1, text = '[Namespace] Update' },
           { lnum = 11, col = 1, end_lnum = 22, end_col = 1, text = '[Module] fetch' },
           { lnum = 22, col = 1, end_lnum = 31, end_col = 1, text = '[Namespace] Same' },
           { lnum = 24, col = 1, end_lnum = 31, end_col = 1, text = '[Module] semver (not active)' },
-        }
-        eq(ref_loclist, loclist)
+        }, fn.getloclist(0))
 
         n.exec('lclose')
 
@@ -1540,6 +1678,7 @@ describe('vim.pack', function()
           -- Should not be affected by special environment variables
           fn.setenv('GIT_WORK_TREE', t.paths.test_source_path)
           fn.setenv('GIT_DIR', vim.fs.joinpath(t.paths.test_source_path, '.git'))
+          fn.setenv('GIT_INDEX_FILE', vim.fs.joinpath(repo_get_path('defbranch'), '.git', 'index'))
           api.nvim_win_set_cursor(0, pos)
           exec_lua(function()
             vim.lsp.buf.hover()
@@ -1562,6 +1701,7 @@ describe('vim.pack', function()
 
           exec_lua('vim.uv.os_unsetenv("GIT_WORK_TREE")')
           exec_lua('vim.uv.os_unsetenv("GIT_DIR")')
+          exec_lua('vim.uv.os_unsetenv("GIT_INDEX_FILE")')
         end
 
         assert_hover({ 14, 0 }, 'Commit from `main` to be removed')
@@ -1651,7 +1791,7 @@ describe('vim.pack', function()
         ref_lockfile.plugins.semver = nil
         eq(ref_lockfile, get_lock_tbl())
 
-        -- - Skip udating
+        -- - Skip updating
         assert_action({ 11, 0 }, fetch_actions, 2)
         pack_assert_content('fetch', 'return "fetch main"')
         line_match(9, '^# Update')
@@ -1687,13 +1827,19 @@ describe('vim.pack', function()
         exec_lua('_G.echo_log = {}')
 
         ref_lockfile.plugins.fetch.rev = git_get_hash('main', 'fetch')
+        git_cmd({ 'checkout', 'main' }, 'fetch')
         repo_write_file('fetch', 'lua/fetch.lua', 'return "fetch new 3"')
         git_add_commit('Commit to be added 3', 'fetch')
 
         assert_action({ 3, 0 }, fetch_actions, 1)
 
         pack_assert_content('fetch', 'return "fetch new 2"')
-        assert_progress_report('Applying updates', { 'fetch' })
+
+        local echo_log = exec_lua('return _G.echo_log')
+        assert_progress_report(vim.list_slice(echo_log, 1, 3), 'Computing updates', { 'fetch' })
+        assert_progress_report(vim.list_slice(echo_log, 4, 6), 'Applying updates', { 'fetch' })
+        eq(6, #echo_log)
+
         line_match(1, '^# Update')
         eq(1, api.nvim_buf_line_count(0))
 
@@ -1702,7 +1848,7 @@ describe('vim.pack', function()
         -- - Can still respect `:write` after action
         n.exec('write')
         eq('vim.pack: Nothing to update', n.exec_capture('1messages'))
-        eq(api.nvim_get_option_value('filetype', {}), '')
+        eq('', api.nvim_get_option_value('filetype', {}))
       end)
 
       it('has buffer-local mappings', function()
@@ -1901,7 +2047,7 @@ describe('vim.pack', function()
       local function assert_origin(ref)
         -- Should be in sync both on disk and in lockfile
         local opts = { cwd = pack_get_plug_path('basic') }
-        local real_origin = system_sync({ 'git', 'remote', 'get-url', 'origin' }, opts)
+        local real_origin = n.system_sync({ 'git', 'remote', 'get-url', 'origin' }, opts)
         eq(ref, vim.trim(real_origin.stdout))
 
         eq(ref, get_lock_tbl().plugins.basic.src)
@@ -1943,7 +2089,7 @@ describe('vim.pack', function()
       end)
 
       -- There should be no progress report about downloading updates
-      assert_progress_report('Computing updates', { 'defbranch' })
+      assert_progress_report(nil, 'Computing updates', { 'defbranch' })
 
       n.exec('write')
       pack_assert_content('defbranch', 'return "defbranch main"')
@@ -1956,22 +2102,28 @@ describe('vim.pack', function()
       exec_lua('vim.pack.update()')
 
       -- During initial download
-      assert_progress_report('Downloading updates', { 'fetch', 'defbranch', 'semver' })
+      assert_progress_report(nil, 'Downloading updates', { 'fetch', 'defbranch', 'semver' })
       exec_lua('_G.echo_log = {}')
 
       -- During application (only for plugins that have updates)
       n.exec('write')
-      assert_progress_report('Applying updates', { 'fetch' })
+      assert_progress_report(nil, 'Applying updates', { 'fetch' })
 
       -- During force update
       n.clear()
       track_nvim_echo()
+      git_cmd({ 'checkout', 'main' }, 'fetch')
       repo_write_file('fetch', 'lua/fetch.lua', 'return "fetch new 3"')
       git_add_commit('Commit to be added 3', 'fetch')
 
       vim_pack_add({ repos_src.fetch, repos_src.defbranch })
       exec_lua('vim.pack.update(nil, { force = true })')
-      assert_progress_report('Updating', { 'fetch', 'defbranch', 'semver' })
+
+      local echo_log = exec_lua('return _G.echo_log')
+      local all_plugs = { 'fetch', 'defbranch', 'semver' }
+      assert_progress_report(vim.list_slice(echo_log, 1, 5), 'Downloading updates', all_plugs)
+      assert_progress_report(vim.list_slice(echo_log, 6, 8), 'Applying updates', { 'fetch' })
+      eq(8, #echo_log)
     end)
 
     it('triggers relevant events', function()
@@ -1983,11 +2135,44 @@ describe('vim.pack', function()
 
       -- Should trigger relevant events only for actually updated plugins
       n.exec('write')
-      local log = exec_lua('return _G.event_log')
-      local find_event = make_find_packchanged(log)
-      eq(1, find_event('Pre', 'update', 'fetch', nil, true))
-      eq(2, find_event('', 'update', 'fetch', nil, true))
-      eq(2, #log)
+      assert_packchanged({
+        { 'Pre', 'update', 'fetch', nil, true },
+        { '', 'update', 'fetch', nil, true },
+      })
+    end)
+
+    it('sources relevant manifest scripts', function()
+      vim_pack_add({ repos_src.manifest })
+      n.clear()
+
+      exec_lua(function()
+        local specs = { { src = repos_src.manifest, version = 'other-branch' } }
+        vim.pack.add(specs, { load = function() end })
+      end)
+
+      watch_events({ 'PackChangedPre', 'PackChanged' })
+      track_nvim_echo()
+      local cwd = fn.getcwd()
+      exec_lua("vim.pack.update({ 'manifest' }, { force = true })")
+
+      -- Should not have side effects after executing script in special context
+      eq(cwd, fn.getcwd())
+      local plug_path = pack_get_plug_path('manifest')
+      eq(false, vim.tbl_contains(api.nvim_list_runtime_paths(), plug_path))
+
+      -- Should execute script in special context after triggering events
+      assert_manifest_scripts(plug_path, {
+        { event = 'PackChangedPre', kind = 'update' },
+        { event = 'script', kind = 'preupdate', cwd = plug_path, rtp_has_plug = true },
+        { event = 'PackChanged', kind = 'update' },
+        { event = 'script', kind = 'update', cwd = plug_path, rtp_has_plug = true },
+      })
+      -- - Should execute update script as it is *after the update*
+      eq(true, exec_lua('return _G.other_script'))
+
+      -- Should warn on errors during script execution
+      eq(true, is_in_echo_log('Error in preupdate script', 'WarningMsg'))
+      eq(true, is_in_echo_log('Error in update script', 'WarningMsg'))
     end)
 
     it('stashes before applying changes', function()
@@ -1999,7 +2184,8 @@ describe('vim.pack', function()
       n.exec('write')
 
       local fetch_path = pack_get_plug_path('fetch')
-      local stash_list = system_sync({ 'git', 'stash', 'list' }, { cwd = fetch_path }).stdout or ''
+      local stash_list = n.system_sync({ 'git', 'stash', 'list' }, { cwd = fetch_path }).stdout
+        or ''
       matches('vim%.pack: %d%d%d%d%-%d%d%-%d%d %d%d:%d%d:%d%d Stash before checkout', stash_list)
 
       -- Update should still be applied
@@ -2009,6 +2195,9 @@ describe('vim.pack', function()
     it('is not affected by special environment variables', function()
       fn.setenv('GIT_WORK_TREE', t.paths.test_source_path)
       fn.setenv('GIT_DIR', vim.fs.joinpath(t.paths.test_source_path, '.git'))
+      local index_path = vim.fs.joinpath(repo_get_path('defbranch'), '.git', 'index')
+      local index = fn.readblob(index_path)
+      fn.setenv('GIT_INDEX_FILE', index_path)
       local ref_environ = fn.environ()
 
       vim_pack_add({ repos_src.fetch })
@@ -2016,6 +2205,7 @@ describe('vim.pack', function()
       pack_assert_content('fetch', 'return "fetch new 2"')
 
       eq(ref_environ, fn.environ())
+      eq(index, fn.readblob(index_path))
     end)
 
     it('works with out of sync lockfile', function()
@@ -2029,6 +2219,7 @@ describe('vim.pack', function()
       eq(1, exec_lua('return #_G.confirm_log'))
       -- - Should checkout `version='main'` as it says in the lockfile
       pack_assert_content('fetch', 'return "fetch new 2"')
+      matches('`fetch`.*fatal', n.exec_capture('messages'))
 
       -- Should regenerate absent lockfile (from present plugins)
       vim.fs.rm(get_lock_path())
@@ -2042,6 +2233,37 @@ describe('vim.pack', function()
       --   after lockfile is deleted.
       eq(nil, lock_plugins.fetch.version)
       pack_assert_content('fetch', 'return "fetch dev"')
+    end)
+
+    it("respects 'packlockfile'", function()
+      n.rmdir(pack_get_dir())
+      pcall(vim.fs.rm, get_lock_path(), { force = true })
+
+      n.clear()
+      local other_lock_path = get_other_lock_path()
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+
+      exec_lua(function()
+        vim.pack.add({ repos_src.basic })
+      end)
+
+      eq(true, vim.uv.fs_stat(other_lock_path) ~= nil)
+      eq(false, vim.uv.fs_stat(get_lock_path()) ~= nil)
+
+      n.clear()
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+
+      exec_lua(function()
+        vim.pack.add({ { src = repos_src.basic, version = 'feat-branch' } })
+        vim.pack.update({ 'basic' }, { force = true })
+      end)
+      pack_assert_content('basic', 'return "basic feat-branch"')
+      local basic_lock = {
+        rev = git_get_hash('feat-branch', 'basic'),
+        src = repos_src.basic,
+        version = "'feat-branch'",
+      }
+      eq({ plugins = { basic = basic_lock } }, vim.json.decode(fn.readblob(other_lock_path)))
     end)
 
     it('validates input', function()
@@ -2119,6 +2341,13 @@ describe('vim.pack', function()
     it('returns list with necessary data', function()
       local basic_data, defbranch_data, plugindirs_data
 
+      -- `git branch` must list branches one per line regardless of `column.ui`.
+      exec_lua([[
+        vim.env.GIT_CONFIG_COUNT = '1'
+        vim.env.GIT_CONFIG_KEY_0 = 'column.ui'
+        vim.env.GIT_CONFIG_VALUE_0 = 'always,dense'
+      ]])
+
       -- Should work just after installation
       exec_lua(function()
         vim.pack.add({
@@ -2169,6 +2398,21 @@ describe('vim.pack', function()
       )
       eq({ basic_data }, exec_lua('return vim.pack.get({ "basic" }, { info = false })'))
       eq({ defbranch_data }, exec_lua('return vim.pack.get({ "defbranch" }, { info = false })'))
+
+      -- Reports manifest
+      vim_pack_add({ repos_src.manifest })
+      local manifest_tbl = {
+        name = 'plug',
+        description = 'Nvim plugin',
+        engine = { nvim = '>=0.12.0', vim = '>=9.1.0' },
+        scripts = {
+          install = 'scripts/install.lua',
+          preupdate = 'scripts/preupdate.vim',
+          update = 'scripts/update.lua',
+          preuninstall = 'scirpts/preuninstall.vim',
+        },
+      }
+      eq(manifest_tbl, exec_lua('return vim.pack.get({ "manifest" })[1].manifest'))
     end)
 
     it('reports potential revision after update', function()
@@ -2292,6 +2536,23 @@ describe('vim.pack', function()
       eq(2, exec_lua('return #vim.pack.get()'))
       eq(2, vim.tbl_count(get_lock_tbl().plugins))
     end)
+
+    it("respects 'packlockfile'", function()
+      n.rmdir(pack_get_dir())
+      pcall(vim.fs.rm, get_lock_path(), { force = true })
+
+      n.clear()
+      local other_lock_path = get_other_lock_path()
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+
+      exec_lua(function()
+        vim.pack.add({ { src = repos_src.basic, version = 'feat-branch' } })
+      end)
+
+      local basic_data = make_basic_data(true, true)
+      eq({ basic_data }, exec_lua('return vim.pack.get()'))
+      eq(false, vim.uv.fs_stat(get_lock_path()) ~= nil)
+    end)
   end)
 
   describe('del()', function()
@@ -2332,21 +2593,23 @@ describe('vim.pack', function()
       local msg = 'vim.pack: Removed plugins: basic, plugindirs'
       eq(msg, n.exec_capture('messages'))
 
+      -- Should trigger relevant events in order as specified in `vim.pack.add()`
+      assert_packchanged({
+        { 'Pre', 'delete', 'basic', 'feat-branch', false },
+        { 'Pre', 'delete', 'defbranch', nil, true },
+        { 'Pre', 'delete', 'plugindirs', nil, false },
+        { '', 'delete', 'basic', 'feat-branch', false },
+        { '', 'delete', 'plugindirs', nil, false },
+      })
+      exec_lua('_G.event_log = {}')
+
       -- `:packdel` should output E5810 instead of the normal error
       eq(
         'Vim(packdel):E5810: Some plugins are active and were not deleted: defbranch',
         pcall_err(n.command, 'packdel defbranch')
       )
       assert_on_disk({ defbranch = true })
-
-      -- Should trigger relevant events in order as specified in `vim.pack.add()`
-      local log = exec_lua('return _G.event_log')
-      local find_event = make_find_packchanged(log)
-      eq(1, find_event('Pre', 'delete', 'basic', 'feat-branch', false))
-      eq(2, find_event('', 'delete', 'basic', 'feat-branch', false))
-      eq(3, find_event('Pre', 'delete', 'plugindirs', nil, false))
-      eq(4, find_event('', 'delete', 'plugindirs', nil, false))
-      eq(4, #log)
+      assert_packchanged({ { 'Pre', 'delete', 'defbranch', nil, true } })
 
       -- Should be possible to force delete active plugins
       n.exec('messages clear')
@@ -2355,15 +2618,13 @@ describe('vim.pack', function()
         vim.pack.del({ 'defbranch' }, { force = true })
       end)
 
-      assert_on_disk({ basic = false, defbranch = false, plugindirs = false })
-
       eq('vim.pack: Removed plugin: defbranch', n.exec_capture('messages'))
 
-      log = exec_lua('return _G.event_log')
-      find_event = make_find_packchanged(log)
-      eq(1, find_event('Pre', 'delete', 'defbranch', nil, true))
-      eq(2, find_event('', 'delete', 'defbranch', nil, false))
-      eq(2, #log)
+      assert_on_disk({ basic = false, defbranch = false, plugindirs = false })
+      assert_packchanged({
+        { 'Pre', 'delete', 'defbranch', nil, true },
+        { '', 'delete', 'defbranch', nil, false },
+      })
     end)
 
     it('works without prior `add()`', function()
@@ -2401,6 +2662,49 @@ describe('vim.pack', function()
       eq({ 'plugindirs' }, vim.tbl_keys(get_lock_tbl().plugins))
     end)
 
+    it("respects 'packlockfile'", function()
+      n.rmdir(pack_get_dir())
+      pcall(vim.fs.rm, get_lock_path(), { force = true })
+
+      n.clear()
+      local other_lock_path = vim.fs.joinpath(fn.stdpath('data'), 'test-pack-lock')
+      api.nvim_set_option_value('packlockfile', other_lock_path, { scope = 'global' })
+
+      exec_lua(function()
+        vim.pack.add({ repos_src.basic })
+      end)
+
+      exec_lua('vim.pack.del({ "basic" }, { force = true })')
+      eq({ plugins = {} }, vim.json.decode(fn.readblob(other_lock_path)))
+      eq(false, pack_exists('basic'))
+      eq(false, vim.uv.fs_stat(get_lock_path()) ~= nil)
+    end)
+
+    it('sources relevant manifest scripts', function()
+      vim_pack_add({ repos_src.manifest })
+      n.clear()
+
+      watch_events({ 'PackChangedPre', 'PackChanged' })
+      track_nvim_echo()
+      local cwd = fn.getcwd()
+      exec_lua("vim.pack.del({ 'manifest' })")
+
+      -- Should not have side effects after executing script in special context
+      eq(cwd, fn.getcwd())
+      local plug_path = pack_get_plug_path('manifest')
+      eq(false, vim.tbl_contains(api.nvim_list_runtime_paths(), plug_path))
+
+      -- Should execute script in special context after triggering events
+      assert_manifest_scripts(plug_path, {
+        { event = 'PackChangedPre', kind = 'delete' },
+        { event = 'script', kind = 'preuninstall', cwd = plug_path, rtp_has_plug = true },
+        { event = 'PackChanged', kind = 'delete' },
+      })
+
+      -- Should warn on errors during script execution
+      eq(true, is_in_echo_log('Error in preuninstall script', 'WarningMsg'))
+    end)
+
     it('validates input', function()
       local function assert(err_pat, input)
         local function del_input()
@@ -2425,5 +2729,17 @@ describe('vim.pack', function()
       end)
       eq('', n.exec_capture('messages'))
     end)
+  end)
+
+  it('creates side effects only if needed', function()
+    assert_no_usage()
+    exec_lua('vim.pack.add({})')
+    assert_no_usage()
+    exec_lua('vim.pack.update({})')
+    assert_no_usage()
+    exec_lua('vim.pack.del({})')
+    assert_no_usage()
+    exec_lua('vim.pack.get({})')
+    assert_no_usage()
   end)
 end)

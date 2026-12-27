@@ -560,11 +560,20 @@ func Test_getcompletion()
   call assert_equal([], l)
 
   let l = getcompletion('', 'filetypecmd')
-  call assert_equal(["indent", "off", "on", "plugin"], l)
+  call assert_equal(["detect", "indent", "off", "on", "plugin"], l)
   let l = getcompletion('not', 'filetypecmd')
   call assert_equal([], l)
   let l = getcompletion('o', 'filetypecmd')
   call assert_equal(['off', 'on'], l)
+  let l = getcompletion('det', 'filetypecmd')
+  call assert_equal(['detect'], l)
+
+  command -nargs=1 -complete=filetypecmd DoFiletype :
+  let l = getcompletion('filetype plugin indent ', 'cmdline')
+  call assert_equal(['off', 'on'], l)
+  let l = getcompletion('DoFiletype ', 'cmdline')
+  call assert_equal(['detect', 'indent', 'off', 'on', 'plugin'], l)
+  delcommand DoFiletype
 
   let l = getcompletion('tag', 'function')
   call assert_true(index(l, 'taglist(') >= 0)
@@ -765,6 +774,11 @@ func Test_getcompletiontype()
   call assert_equal('var', getcompletiontype('let v:n'))
   call assert_equal('function', getcompletiontype('call tag'))
   call assert_equal('help', getcompletiontype('help '))
+  " must not write into a read-only empty string
+  call assert_equal('command', getcompletiontype(v:_null_string))
+  call assert_equal(getcompletion('', 'cmdline'),
+    \ getcompletion(v:_null_string, 'cmdline'))
+  call assert_fails('call getcompletion([], "cmdline")', 'E730:')
 endfunc
 
 func Test_multibyte_expression()
@@ -1253,6 +1267,12 @@ func Test_cmdline_complete_various()
   call feedkeys(":1,2\"\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"1,2\"\<C-A>", @:)
 
+  " completion for command after a pattern address (containing delimiter)
+  call feedkeys(":/foo[/]bar\\/baz/num\<C-A>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"/foo[/]bar\\/baz/number", @:)
+  call feedkeys(":?foo[?]bar\\?baz?num\<C-A>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"?foo[?]bar\\?baz?number", @:)
+
   " completion for :k command
   call feedkeys(":ka\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"ka\<C-A>", @:)
@@ -1365,6 +1385,14 @@ func Test_cmdline_complete_various()
   call feedkeys(":au X\<C-A>\<C-B>\"\<CR>", 'xt')
   call assert_equal("\"au XTest.test", @:)
   augroup! XTest.test
+
+  " command completion after "++once" and "++nested" in :autocmd
+  call feedkeys(":au BufEnter * ++once setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * ++once setl filetype", @:)
+  call feedkeys(":au BufEnter * ++nested ++once setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * ++nested ++once setl filetype", @:)
+  call feedkeys(":au BufEnter * nested setl filety\<Tab>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"au BufEnter * nested setl filetype", @:)
 
   " completion for the :unlet command
   call feedkeys(":unlet one two\<C-A>\<C-B>\"\<CR>", 'xt')
@@ -1722,6 +1750,7 @@ func Test_getcmdtype_getcmdprompt()
 endfunc
 
 func Test_getcmdwintype()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   call feedkeys("q/:let a = getcmdwintype()\<CR>:q\<CR>", 'x!')
   call assert_equal('/', a)
 
@@ -1738,6 +1767,7 @@ func Test_getcmdwintype()
 endfunc
 
 func Test_getcmdwin_autocmd()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   let s:seq = []
   augroup CmdWin
   au WinEnter * call add(s:seq, 'WinEnter ' .. win_getid())
@@ -1854,6 +1884,7 @@ func Test_cmdline_overstrike()
 endfunc
 
 func Test_cmdwin_bug()
+  throw 'Skipped: Nvim supports cmdwin freedom #40312'
   let winid = win_getid()
   sp
   try
@@ -1955,6 +1986,7 @@ func Test_buffers_lastused()
 endfunc
 
 func Test_cmdwin_feedkeys()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   " This should not generate E488
   call feedkeys("q:\<CR>", 'x')
   " Using feedkeys with q: only should automatically close the cmd window
@@ -1966,6 +1998,7 @@ endfunc
 " Tests for the issues fixed in 7.4.441.
 " When 'cedit' is set to Ctrl-C, opening the command window hangs Vim
 func Test_cmdwin_cedit()
+  throw 'Skipped: Nvim supports cmdwin freedom #40312'
   exe "set cedit=\<C-c>"
   normal! :
   call assert_equal(1, winnr('$'))
@@ -2044,6 +2077,7 @@ func Test_cmdline_expand_special()
 endfunc
 
 func Test_cmdwin_jump_to_win()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   call assert_fails('call feedkeys("q:\<C-W>\<C-W>\<CR>", "xt")', 'E11:')
   new
   set modified
@@ -2060,6 +2094,7 @@ func Test_cmdwin_jump_to_win()
 endfunc
 
 func Test_cmdwin_tabpage()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   tabedit
   call assert_fails("silent norm q/g	:I\<Esc>", 'E11:')
   tabclose!
@@ -2259,6 +2294,27 @@ func Wildmode_tests()
   call assert_equal('oneA  oneB  oneC', g:Sline)
   call assert_equal('"MyCmd one', @:)
 
+  " Colon-separated modes apply during the same completion phase.
+  call writefile([], 'XwildmodeA', 'D')
+  call writefile([], 'XwildmodeB', 'D')
+  call writefile([], 'XwildmodeC', 'D')
+  set wildmode=list:full
+  let g:Sline = ''
+  call feedkeys(":e Xwildmode\t\<F4>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('XwildmodeA  XwildmodeB  XwildmodeC', g:Sline)
+  call assert_equal('"e XwildmodeA', @:)
+  call feedkeys(":e Xwildmode\t\t\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"e XwildmodeB', @:)
+
+  " Comma-separated modes apply on consecutive Tab presses.
+  set wildmode=list,full
+  let g:Sline = ''
+  call feedkeys(":MyCmd o\t\<F4>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('oneA  oneB  oneC', g:Sline)
+  call assert_equal('"MyCmd o', @:)
+  call feedkeys(":MyCmd o\t\t\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+
   set wildmode=""
   call feedkeys(":MyCmd \t\t\<C-B>\"\<CR>", 'xt')
   call assert_equal('"MyCmd oneA', @:)
@@ -2293,6 +2349,13 @@ func Wildmode_tests()
   call feedkeys(":MyCmd o\t\t\<C-Y>\<C-B>\"\<CR>", 'xt')
   call assert_equal('"MyCmd o', @:)
 
+  " 'noselect' takes precedence over 'full' on the first Tab.
+  set wildmode=noselect:full
+  call feedkeys(":MyCmd o\t\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd o', @:)
+  call feedkeys(":MyCmd o\t\t\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+
   " When 'full' is present, complete after first <tab>.
   set wildmode=noselect,full
   call feedkeys(":MyCmd o\t\<C-B>\"\<CR>", 'xt')
@@ -2304,10 +2367,24 @@ func Wildmode_tests()
   call feedkeys(":MyCmd o\t\t\t\<C-Y>\<C-B>\"\<CR>", 'xt')
   call assert_equal('"MyCmd oneB', @:)
 
-  " 'noselect' has no effect when 'longest' is present.
+  " 'longest:noselect' and 'longest:noinsert' show the menu like 'longest:full'
+  cnoremap <expr> <F2> wildmenumode()
   set wildmode=noselect:longest
-  call feedkeys(":MyCmd o\t\<C-B>\"\<CR>", 'xt')
-  call assert_equal('"MyCmd one', @:)
+  call feedkeys(":MyCmd o\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  set wildmode=longest:noselect
+  call feedkeys(":MyCmd one\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  call feedkeys(":MyCmd o\t\<C-N>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+  call feedkeys(":h 'wil\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal("\"h 'wild1", @:)
+  set wildmode=longest:noinsert
+  call feedkeys(":MyCmd o\t\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd one1', @:)
+  call feedkeys(":MyCmd o\t\<C-N>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"MyCmd oneA', @:)
+  cunmap <F2>
 
   " Complete 'noselect' value in 'wildmode' option
   set wildmode&
@@ -2553,6 +2630,7 @@ endfunc
 
 " Test for normal mode commands not supported in the cmd window
 func Test_cmdwin_blocked_commands()
+  throw 'Skipped: Nvim supports cmdwin freedom #40312'
   call assert_fails('call feedkeys("q:\<C-T>\<CR>", "xt")', 'E11:')
   call assert_fails('call feedkeys("q:\<C-]>\<CR>", "xt")', 'E11:')
   call assert_fails('call feedkeys("q:\<C-^>\<CR>", "xt")', 'E11:')
@@ -2584,6 +2662,7 @@ endfunc
 
 " Close the Cmd-line window in insert mode using CTRL-C
 func Test_cmdwin_insert_mode_close()
+  throw "Skipped: Nvim supports cmdwin freedom #40312"
   %bw!
   let s = ''
   exe "normal q:a\<C-C>let s='Hello'\<CR>"
@@ -2607,6 +2686,18 @@ func Test_zero_line_search()
   0;/pattern/d
   call assert_equal(["2, ", "3, pattern"], getline(1,'$'))
   q!
+endfunc
+
+func Test_pattern_address_with_command()
+  new
+  call setline(1, ["one", "two - foo/bar/baz", "three - foo?bar?baz", "four"])
+  call cursor(1, 1)
+  :/foo[/]bar\/baz/print
+  call assert_equal("two - foo/bar/baz", getline('.'))
+  call cursor("$", 1)
+  :?foo[?]bar\?baz?print
+  call assert_equal("three - foo?bar?baz", getline('.'))
+  bwipe!
 endfunc
 
 func Test_read_shellcmd()
@@ -3248,6 +3339,87 @@ func Test_wildmenu_pum()
   call StopVimInTerminal(buf)
 endfunc
 
+" Test that popup_settext() from a CmdlineChanged autocmd updates the
+" cmdline-mode info popup without needing an explicit :redraw (#20175).
+func Test_wildmenu_pum_info_async_update()
+  CheckScreendump
+  CheckRunVimInTerminal
+
+  let lines =<< trim END
+      vim9script
+      set completeopt=menuone,popup
+      set wildmenu wildoptions=pum wildcharm=<Tab>
+      augroup Test
+          au!
+          au CmdlineChanged : UpdateInfo()
+      augroup END
+
+      def UpdateInfo()
+          if getcmdcompltype() != 'customlist,Complete'
+              return
+          endif
+          var id = popup_findinfo()
+          if id != 0
+              id->popup_settext('done')
+              popup_show(id)
+          endif
+      enddef
+
+      def Complete(_, _, _): list<dict<any>>
+          return [{word: '1', info: 'lazy'}, {word: '2', info: 'lazy'}]
+      enddef
+
+      command! -nargs=1 -complete=customlist,Complete Test echo <args>
+  END
+  call writefile(lines, 'XtestWildmenuInfoAsync', 'D')
+  let buf = RunVimInTerminal('-S XtestWildmenuInfoAsync', #{rows: 14, cols: 50})
+  call term_sendkeys(buf, ":Test \<Tab>")
+  call TermWait(buf, 200)
+  call VerifyScreenDump(buf, 'Test_wildmenu_pum_info_async_update', {})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call StopVimInTerminal(buf)
+endfunc
+
+" Test that "list" and "full" in the same 'wildmode' phase list the matches
+" and show the wildmenu as well
+func Test_wildmenu_with_list_full()
+  call writefile([], 'XwildA', 'D')
+  call writefile([], 'XwildB', 'D')
+  func! SaveScreenLineAbove()
+    let g:Sabove = Screenline(&lines - 2)
+    return ''
+  endfunc
+  cnoremap <expr> <F2> wildmenumode()
+  cnoremap <expr> <F3> SaveScreenLineAbove()
+  set wildmenu wildmode=list:full
+
+  " The matches are listed above the menu.
+  let [g:Sabove, g:Sline] = ['', '']
+  call feedkeys(":e Xwild\<Tab>\<F3>\<F4>\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"e XwildA1', @:)
+  call assert_equal('XwildA  XwildB', g:Sabove)
+  call assert_equal('XwildA  XwildB', g:Sline)
+
+  " The popup menu is shown over the listed matches.
+  set wildoptions=pum
+  call feedkeys(":e Xwild\<Tab>\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('"e XwildA1', @:)
+
+  " Without 'wildmenu' the matches are listed as before.
+  set nowildmenu wildoptions=
+  let g:Sline = ''
+  call feedkeys(":e Xwild\<Tab>\<F4>\<F2>\<C-B>\"\<CR>", 'xt')
+  call assert_equal('XwildA  XwildB', g:Sline)
+  call assert_equal('"e XwildA0', @:)
+
+  cunmap <F2>
+  cunmap <F3>
+  delfunc SaveScreenLineAbove
+  unlet g:Sabove
+  set nowildmenu wildoptions& wildmode&
+endfunc
+
 " Test for wildmenumode() with the cmdline popup menu
 func Test_wildmenumode_with_pum()
   set wildmenu
@@ -3535,7 +3707,7 @@ endfunc
 func Test_fuzzy_completion_bufname_fullpath()
   CheckUnix
   set wildoptions&
-  call mkdir('Xcmd/Xstate/Xfile.js', 'pR')
+  call mkdir('Xcmd/Xstate', 'pR')
   edit Xcmd/Xstate/Xfile.js
   cd Xcmd/Xstate
   enew
@@ -3572,7 +3744,9 @@ endfunc
 func Test_completion_filetypecmd()
   set wildoptions&
   call feedkeys(":filetype \<C-A>\<C-B>\"\<CR>", 'tx')
-  call assert_equal('"filetype indent off on plugin', @:)
+  call assert_equal('"filetype detect indent off on plugin', @:)
+  call feedkeys(":filetype det\<C-A>\<C-B>\"\<CR>", 'tx')
+  call assert_equal('"filetype detect', @:)
   call feedkeys(":filetype plugin \<C-A>\<C-B>\"\<CR>", 'tx')
   call assert_equal('"filetype plugin indent off on', @:)
   call feedkeys(":filetype indent \<C-A>\<C-B>\"\<CR>", 'tx')
@@ -3585,6 +3759,10 @@ func Test_completion_filetypecmd()
   call assert_equal('"filetype off on', @:)
   call feedkeys(":filetype indent of\<C-A>\<C-B>\"\<CR>", 'tx')
   call assert_equal('"filetype indent off', @:)
+  call feedkeys(":filetype plugin\<C-A>\<C-B>\"\<CR>", 'tx')
+  call assert_equal('"filetype plugin', @:)
+  call feedkeys(":filetype plugin indent\<C-A>\<C-B>\"\<CR>", 'tx')
+  call assert_equal('"filetype plugin indent', @:)
   set wildoptions&
 endfunc
 
@@ -4109,6 +4287,13 @@ func Test_cmdline_complete_breakadd()
   call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('', 'breakpoint'))
   let l = getcompletion('not', 'breakpoint')
   call assert_equal([], l)
+
+  command -nargs=1 -complete=breakpoint DoBreak :
+  call getcompletion('breakdel ', 'cmdline')
+  call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('DoBreak ', 'cmdline'))
+  call getcompletion('breakdel ', 'cmdline')
+  call assert_equal(['expr', 'file', 'func', 'here'], getcompletion('', 'breakpoint'))
+  delcommand DoBreak
 
   " Test for :breakadd file [lnum] <file>
   call writefile([], 'Xscript')

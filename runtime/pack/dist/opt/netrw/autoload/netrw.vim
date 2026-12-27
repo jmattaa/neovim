@@ -1,7 +1,7 @@
 " Creator:    Charles E Campbell
 " Previous Maintainer: Luca Saccarola <github.e41mv@aleeas.com>
 " Maintainer: This runtime file is looking for a new maintainer.
-" Last Change: 2026 Jun 10
+" Last Change: 2026 Dec 21
 " Copyright:  Copyright (C) 2016 Charles E. Campbell {{{1
 "             Permission is hereby granted to use and distribute this code,
 "             with or without modifications, provided that this copyright
@@ -375,7 +375,7 @@ if has("win32")
 else
   call s:NetrwInit("g:netrw_glob_escape",'*[]?`{~$\')
 endif
-call s:NetrwInit("g:netrw_menu_escape",'.&? \')
+call s:NetrwInit("g:netrw_menu_escape",'.&? \|')
 call s:NetrwInit("s:netrw_map_escape","<|\n\r\\\<C-V>\"")
 if has("gui_running") && (&enc == 'utf-8' || &enc == 'utf-16' || &enc == 'ucs-4')
   let s:treedepthstring= "│ "
@@ -418,7 +418,7 @@ endif
 "                == 6: Texplore
 function netrw#Explore(indx,dosplit,style,...)
   if !exists("b:netrw_curdir")
-    let b:netrw_curdir= getcwd()
+    let b:netrw_curdir= netrw#fs#Cwd(0)
   endif
 
   " record current file for Rexplore's benefit
@@ -525,6 +525,10 @@ function netrw#Explore(indx,dosplit,style,...)
     call s:NetrwClearExplore()
     return
   endif
+  " Win32: Use forward slashes
+  if !g:netrw_cygwin && has("win32")
+    let dirname= substitute(dirname,'\','/','g')
+  endif
 
   if dirname =~ '\.\./\=$'
     let dirname= simplify(fnamemodify(dirname,':p:h'))
@@ -567,15 +571,15 @@ function netrw#Explore(indx,dosplit,style,...)
   endif
 
   if starpat == 0 && a:indx >= 0
-    " [Explore Hexplore Vexplore Sexplore] [dirname]
     if dirname == ""
       let dirname= curfiledir
     endif
+    " [Explore Hexplore Vexplore Sexplore] [dirname]
     if dirname =~# '^scp://' || dirname =~ '^ftp://'
       call netrw#Nread(2,dirname)
     else
       if dirname == ""
-        let dirname= getcwd()
+        let dirname= netrw#fs#Cwd(0)
       elseif has("win32") && !g:netrw_cygwin
         " Windows : check for a drive specifier, or else for a remote share name ('\\Foo' or '//Foo',
         " depending on whether backslashes have been converted to forward slashes by earlier code).
@@ -960,16 +964,19 @@ function netrw#Obtain(islocal,fname,...)
     let tgtdir= getcwd()
   endif
 
-  if exists("b:netrw_islocal") && b:netrw_islocal
+  if a:islocal
     " obtain a file from local b:netrw_curdir to (local) tgtdir
     if exists("b:netrw_curdir") && getcwd() != b:netrw_curdir
       let topath = netrw#fs#ComposePath(tgtdir,"")
+      " names in the listing are relative to b:netrw_curdir, not to vim's current directory
+      let fnamelist = map(copy(fnamelist), {_, fname -> isabsolutepath(fname) ? fname : netrw#fs#ComposePath(b:netrw_curdir, fname)})
       if has("win32") && !g:netrw_cygwin
-        " transfer files one at time
+        " transfer files one at time; "copy" in cmd.exe does not handle the
+        " composed paths reliably, use filecopy() as s:NetrwMarkFileCopy() does
         for fname in fnamelist
-          call system(g:netrw_localcopycmd.g:netrw_localcopycmdopt." ".netrw#os#Escape(fname)." ".netrw#os#Escape(topath))
-          if v:shell_error != 0
-            call netrw#msg#Notify('WARNING', printf('consider setting g:netrw_localcopycmd<%s> to something that works', g:netrw_localcopycmd))
+          let tgt = netrw#fs#ComposePath(tgtdir, fnamemodify(fname, ':t'))
+          if !filecopy(fname, tgt)
+            call netrw#msg#Notify('ERROR', printf('copy failed, unable to filecopy() <%s> to <%s>', fname, tgt))
             return
           endif
         endfor
@@ -995,7 +1002,7 @@ function netrw#Obtain(islocal,fname,...)
     endif
     call s:NetrwMethod(b:netrw_curdir)
     if !s:NetrwValidateHostname(g:netrw_machine)
-        call netrw#msg#Notify('ERROR', 'Rejecting invalid hostname: <%s>', g:netrw_machine)
+        call netrw#msg#Notify('ERROR', printf('Rejecting invalid hostname: <%s>', g:netrw_machine))
         return
     endif
 
@@ -2274,7 +2281,12 @@ function s:NetrwGetFile(readcmd, tfile, method)
 
         " edit temporary file (ie. read the temporary file in)
         if     rfile =~ '\.zip$'
-            call zip#Browse(tfile)
+            if exists("#zip")
+                call zip#Browse(tfile)
+            elseif exists("#nvim.zip")
+                call s:NetrwBufRename(rfile)
+                call luaeval("require('nvim.zip').browse(_A[1], _A[2])", [bufnr(), tfile])
+            endif
         elseif rfile =~ '\.tar$'
             call tar#Browse(tfile)
         elseif rfile =~ '\.tar\.gz$'
@@ -2573,7 +2585,7 @@ endfunction
 " s:NetrwValidateHostname:  Validate that the hostname is valid {{{2
 " Input:
 "   hostname, may include an optional username and port number, e.g.
-"       user@hostname:port
+"   user@hostname:port
 "   allow a alphanumeric hostname or an IPv(4/6) address
 " Output:
 "  true if g:netrw_machine is valid according to RFC1123 #Section 2
@@ -2581,8 +2593,8 @@ function s:NetrwValidateHostname(hostname)
   " Username:
   let user_pat = '\%([a-zA-Z0-9._-]\+@\)\?'
   " Hostname: 1-64 chars, alphanumeric/dots/hyphens.
-  " No leading/trailing dots/hyphens.
-  let host_pat = '[a-zA-Z0-9_]\%([-a-zA-Z0-9._]\{0,62}[a-zA-Z0-9_]\)\?'
+  " No leading dots/hyphens; optional trailing dot for FQDNs.
+  let host_pat = '[a-zA-Z0-9_]\%([-a-zA-Z0-9._]\{0,62}[a-zA-Z0-9_]\)\?\.\?'
   " Port: 16 bit unsigned integer
   let port_pat = '\%(:\d\{1,5\}\)\?$'
 
@@ -3083,7 +3095,7 @@ function s:NetrwBrowse(islocal,dirname)
     elseif !a:islocal && dirname !~ '[\/]$' && dirname !~ '^"'
         " s:NetrwBrowse :  remote regular file handler {{{3
         if bufname(dirname) != ""
-            exe "NetrwKeepj b ".bufname(dirname)
+            exe "NetrwKeepj b ".fnameescape(bufname(dirname))
         else
             " attempt transfer of remote regular file
 
@@ -3773,13 +3785,13 @@ function s:NetrwBookmarkMenu()
         if exists("g:netrw_bookmarklist") && g:netrw_bookmarklist != [] && g:netrw_dirhistmax > 0
             let cnt= 1
             for bmd in g:netrw_bookmarklist
-                let bmd= escape(bmd,g:netrw_menu_escape)
+                let ebmd= s:NetrwMenuLabel(bmd)
 
                 " show bookmarks for goto menu
-                exe 'sil! menu '.g:NetrwMenuPriority.".2.".cnt." ".g:NetrwTopLvlMenu.'Bookmarks.'.bmd.'    :e '.bmd."\<cr>"
+                exe 'sil! menu '.g:NetrwMenuPriority.".2.".cnt." ".g:NetrwTopLvlMenu.'Bookmarks.'.ebmd."    :exe 'e '.fnameescape(g:netrw_bookmarklist[".(cnt - 1)."])\<cr>"
 
                 " show bookmarks for deletion menu
-                exe 'sil! menu '.g:NetrwMenuPriority.".8.2.".cnt." ".g:NetrwTopLvlMenu.'Bookmarks\ and\ History.Bookmark\ Delete.'.bmd.'   '.cnt."mB"
+                exe 'sil! menu '.g:NetrwMenuPriority.".8.2.".cnt." ".g:NetrwTopLvlMenu.'Bookmarks\ and\ History.Bookmark\ Delete.'.ebmd.'   '.cnt."mB"
                 let cnt= cnt + 1
             endfor
 
@@ -3794,8 +3806,8 @@ function s:NetrwBookmarkMenu()
                 let histcnt  = histcnt + 1
                 let priority = g:netrw_dirhistcnt + histcnt
                 if exists("g:netrw_dirhist_{cnt}")
-                    let histdir= escape(g:netrw_dirhist_{cnt},g:netrw_menu_escape)
-                    exe 'sil! menu '.g:NetrwMenuPriority.".3.".priority." ".g:NetrwTopLvlMenu.'History.'.histdir.'    :e '.histdir."\<cr>"
+                    let histdir= s:NetrwMenuLabel(g:netrw_dirhist_{cnt})
+                    exe 'sil! menu '.g:NetrwMenuPriority.".3.".priority." ".g:NetrwTopLvlMenu.'History.'.histdir."    :exe 'e '.fnameescape(g:netrw_dirhist_".cnt.")\<cr>"
                 endif
                 let first = 0
                 let cnt   = ( cnt - 1 ) % g:netrw_dirhistmax
@@ -3861,7 +3873,7 @@ function s:NetrwBrowseChgDir(islocal, newdir, cursor, ...)
     endif
 
     " set up o/s-dependent directory recognition pattern
-    let dirpat = has("amiga") ? '[\/:]$' : '[\/]$'
+    let dirpat = has("amiga") || has('win32') ? '[\/:]$' : '/$'
 
     if newdir !~ dirpat && !(a:islocal && isdirectory(s:NetrwFile(netrw#fs#ComposePath(dirname, newdir))))
         " ------------------------------
@@ -3935,7 +3947,7 @@ function s:NetrwBrowseChgDir(islocal, newdir, cursor, ...)
                             let curwin= winnr()
                             exe "NetrwKeepj keepalt ".winnr("$")."wincmd w"
                             vs
-                            exe "NetrwKeepj keepalt ".g:netrw_chgwin."wincmd ".curwin
+                            exe "NetrwKeepj keepalt ".curwin."wincmd w"
                         endif
                         exe "NetrwKeepj keepalt ".g:netrw_chgwin."wincmd w"
                     endif
@@ -4306,12 +4318,12 @@ endfunction
 "    NetrwKeepj [keepalt] <OPT> <CMD> <FILENAME>
 function s:NetrwEditFile(cmd,opt,fname)
     if exists("g:netrw_altfile") && g:netrw_altfile && &ft == "netrw"
-        exe "NetrwKeepj noswapfile keepalt ".a:opt." ".a:cmd." ".fnameescape(a:fname)
+        exe "NetrwKeepj keepalt ".a:opt." ".a:cmd." ".fnameescape(a:fname)
     else
         if a:cmd =~# 'e\%[new]!' && !&hidden && getbufvar(bufname('%'), '&modified', 0)
             call setbufvar(bufname('%'), '&bufhidden', 'hide')
         endif
-        exe "NetrwKeepj noswapfile ".a:opt." ".a:cmd." ".fnameescape(a:fname)
+        exe "NetrwKeepj ".a:opt." ".a:cmd." ".fnameescape(a:fname)
     endif
 endfunction
 
@@ -4483,7 +4495,7 @@ function s:NetrwHome()
         if exists("g:netrw_mkdir")
             call system(g:netrw_mkdir." ".s:ShellEscape(s:NetrwFile(home)))
         else
-            call mkdir(home)
+            call mkdir(home, 'p')
         endif
     endif
 
@@ -4987,7 +4999,7 @@ function s:NetrwMaps(islocal)
             nno  <buffer> <silent>              <Plug>NetrwSLeftmouse   :exec "norm! \<lt>leftmouse>"<bar>call <SID>NetrwSLeftmouse(1)<cr>
             nno  <buffer> <silent>              <Plug>NetrwSLeftdrag    :exec "norm! \<lt>leftmouse>"<bar>call <SID>NetrwSLeftdrag(1)<cr>
             nmap <buffer> <silent>              <Plug>Netrw2Leftmouse   -
-                exe 'nnoremap <buffer> <silent> <rightmouse>  :exec "norm! \<lt>leftmouse>"<bar>call <SID>NetrwLocalRm("'.mapsafecurdir.'")<cr>'
+            exe 'nnoremap <buffer> <silent> <rightmouse>  :exec "norm! \<lt>leftmouse>"<bar>call <SID>NetrwLocalRm("'.mapsafecurdir.'")<cr>'
             exe 'vnoremap <buffer> <silent> <rightmouse>  :exec "norm! \<lt>leftmouse>"<bar>call <SID>NetrwLocalRm("'.mapsafecurdir.'")<cr>'
         endif
         exe 'nnoremap <buffer> <silent> <nowait> <del>       :call <SID>NetrwLocalRm("'.mapsafecurdir.'")<cr>'
@@ -7123,6 +7135,14 @@ function s:NetrwSplit(mode)
     let @@= ykeep
 endfunction
 
+" s:NetrwMenuLabel: return {path} for use as a menu label {{{2
+"   Control characters would end the label or the :menu command, show them as ^X
+function s:NetrwMenuLabel(path)
+    let label = substitute(a:path, '[[:cntrl:]]',
+                \ '\=submatch(0) == "\x7f" ? "^?" : "^" .. nr2char(char2nr(submatch(0)) + 64)', 'g')
+    return escape(label, g:netrw_menu_escape)
+endfunction
+
 " s:NetrwTgtMenu: {{{2
 function s:NetrwTgtMenu()
     if !exists("s:netrw_menucnt")
@@ -7150,9 +7170,9 @@ function s:NetrwTgtMenu()
                     continue
                 endif
                 let tgtdict[bmd]= cnt
-                let ebmd= escape(bmd,g:netrw_menu_escape)
+                let ebmd= s:NetrwMenuLabel(bmd)
                 " show bookmarks for goto menu
-                exe 'sil! menu <silent> '.g:NetrwMenuPriority.".19.1.".cnt." ".g:NetrwTopLvlMenu.'Targets.'.ebmd." :call netrw#MakeTgt('".bmd."')\<cr>"
+                exe 'sil! menu <silent> '.g:NetrwMenuPriority.".19.1.".cnt." ".g:NetrwTopLvlMenu.'Targets.'.ebmd." :call netrw#MakeTgt(g:netrw_bookmarklist[".(cnt - 1)."])\<cr>"
                 let cnt= cnt + 1
             endfor
         endif
@@ -7169,8 +7189,8 @@ function s:NetrwTgtMenu()
                         continue
                     endif
                     let tgtdict[histentry] = histcnt
-                    let ehistentry         = escape(histentry,g:netrw_menu_escape)
-                    exe 'sil! menu <silent> '.g:NetrwMenuPriority.".19.2.".priority." ".g:NetrwTopLvlMenu.'Targets.'.ehistentry."     :call netrw#MakeTgt('".histentry."')\<cr>"
+                    let ehistentry         = s:NetrwMenuLabel(histentry)
+                    exe 'sil! menu <silent> '.g:NetrwMenuPriority.".19.2.".priority." ".g:NetrwTopLvlMenu.'Targets.'.ehistentry."     :call netrw#MakeTgt(g:netrw_dirhist_".histcnt.")\<cr>"
                 endif
                 let histcnt = histcnt + 1
             endwhile
@@ -8382,10 +8402,6 @@ function s:LocalBrowseRefresh()
     if !exists("w:netrw_bannercnt")
         return
     endif
-    if !empty(getcmdwintype())
-        " cannot move away from cmdline window, see :h E11
-        return
-    endif
     if exists("s:netrw_events") && s:netrw_events == 1
         " s:LocalFastBrowser gets called (indirectly) from a
         let s:netrw_events= 2
@@ -8466,7 +8482,7 @@ function s:LocalFastBrowser()
     "    g:netrw_fastbrowse=0 : slow   speed, never re-use directory listing
     "                      =1 : medium speed, re-use directory listing for remote only
     "                      =2 : fast   speed, always re-use directory listing when possible
-    if g:netrw_fastbrowse <= 1 && !exists("#ShellCmdPost") && !exists("s:netrw_events")
+    if g:netrw_fastbrowse <= 1 && !exists("#AuNetrwEvent#ShellCmdPost") && !exists("s:netrw_events")
         let s:netrw_events= 1
         augroup AuNetrwEvent
             au!
@@ -8479,7 +8495,7 @@ function s:LocalFastBrowser()
 
     " user must have changed fastbrowse to its fast setting, so remove
     " the associated autocmd events
-    elseif g:netrw_fastbrowse > 1 && exists("#ShellCmdPost") && exists("s:netrw_events")
+    elseif g:netrw_fastbrowse > 1 && exists("#AuNetrwEvent#ShellCmdPost") && exists("s:netrw_events")
         unlet s:netrw_events
         augroup AuNetrwEvent
             au!
@@ -8683,7 +8699,16 @@ function s:NetrwLocalRename(path) range
             endif
 
             NetrwKeepj norm! 0
+            let reset_ssl = 0
+            if exists('+shellslash') && !&ssl
+                let reset_ssl = 1
+                set ssl
+            endif
+            " Consistently use / as directory separator
             let oldname= netrw#fs#ComposePath(a:path,curword)
+            if reset_ssl
+                set nossl
+            endif
 
             call inputsave()
             let newname= input("Moving ".oldname." to : ",substitute(oldname,'/*$','','e'))
@@ -8804,7 +8829,7 @@ function s:NetrwLocalRmFile(path, fname, all)
             call netrw#msg#Notify('ERROR', printf("unable to delete <%s>!", rmfile))
         else
             " Remove file only if there are no pending changes
-            execute printf('silent! bwipeout %s', rmfile)
+            execute printf('silent! bwipeout %s', fnameescape(rmfile))
         endif
 
     elseif dir && (all || empty(ok))
@@ -9201,7 +9226,7 @@ function s:NetrwEnew(...)
     " COMBAK: this causes a problem, see P43
     "  setl nobl
     let netrw_keepdiff= &l:diff
-    call s:NetrwEditFile("enew!","","")
+    call s:NetrwEditFile("enew!","noswapfile","")
     let &l:diff= netrw_keepdiff
     NetrwKeepj call s:NetrwOptionsSave("w:")
 
@@ -9289,12 +9314,9 @@ function s:NetrwLcd(newdir)
 
     if err472
         call netrw#msg#Notify('ERROR', printf('unable to change directory to <%s> (permissions?)', a:newdir))
-        if exists("w:netrw_prvdir")
-            let a:newdir= w:netrw_prvdir
-        else
+        if !exists("w:netrw_prvdir")
             call s:NetrwOptionsRestore("w:")
             exe "setl ".g:netrw_bufsettings
-            let a:newdir= dirname
         endif
         return -1
     endif

@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local exec_lua = n.exec_lua
 local eq = t.eq
 
@@ -57,6 +58,34 @@ describe('md_to_vimdoc', function()
     '          para2',
     '',
   }, 0, 10, 78)
+
+  test('renders bold notes and block quotes as prose', {
+    '> **Note:** Handle functions also apply.',
+  }, {
+    'Note: Handle functions also apply.',
+    '',
+  })
+
+  test('keeps URL links separate from help tag definitions', {
+    'See [poll(2)](https://example.com/poll).',
+    '',
+    '[poll-section]()',
+  }, {
+    'See poll(2) (https://example.com/poll).',
+    '',
+    '                                                        *poll-section*',
+    '',
+  })
+
+  test('renders a separator without showing reference definitions', {
+    '---',
+    '',
+    '[libuv]: https://libuv.org/',
+  }, {
+    string.rep('-', 70),
+    '',
+    '',
+  })
 
   test('inline 1', { '(`string`)' }, { '(`string`)', '' })
 end)

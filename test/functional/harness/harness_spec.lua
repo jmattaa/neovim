@@ -1,6 +1,7 @@
 -- Black-box tests for the local Lua harness itself. These spawn a separate
 -- Nvim process instead of driving an embedded instance via testnvim.
 local t = require('test.testutil')
+local describe, it, pending, finally = t.describe, t.it, t.pending, t.finally
 local uv = vim.uv
 
 local eq = t.eq
@@ -17,6 +18,11 @@ local function mkdir(path)
   assert(t.mkdir(path), ('failed to create directory: %s'):format(path))
 end
 
+-- Prepended to each *_spec.lua fixture so it can use the test framework.
+local spec_preamble = "local h = require('test.harness'); local eq = require('test.assert').eq; "
+  .. 'local describe, it, before_each, after_each, setup, teardown, pending, finally = '
+  .. 'h.describe, h.it, h.before_each, h.after_each, h.setup, h.teardown, h.pending, h.finally; '
+
 ---@param suite_files table<string, string>
 ---@return string
 local function write_suite(suite_files)
@@ -24,7 +30,12 @@ local function write_suite(suite_files)
   mkdir(dir)
 
   for name, contents in pairs(suite_files) do
-    t.write_file(dir .. '/' .. name, contents)
+    if name:match('_spec%.lua$') then
+      contents = spec_preamble .. contents
+    end
+    local path = ('%s/%s'):format(dir, name)
+    vim.fn.mkdir(vim.fs.dirname(path), 'p')
+    t.write_file(path, contents)
   end
 
   return dir
@@ -50,8 +61,9 @@ end
 
 ---@param suite_dir string
 ---@param extra_args? string[]
+---@param runner_args? string[] Runner args (-P, -X), before the harness args.
 ---@return integer, string
-local function run_harness(suite_dir, extra_args)
+local function run_harness(suite_dir, extra_args, runner_args)
   local env_root = t.tmpname(false)
   mkdir(env_root)
   mkdir(env_root .. '/config')
@@ -65,26 +77,27 @@ local function run_harness(suite_dir, extra_args)
   local err = {}
   local exit_code --- @type integer?
 
-  local args = {
-    '-l',
-    runner,
+  local args = { '-l', runner }
+  vim.list_extend(args, runner_args or {})
+  vim.list_extend(args, {
     '-v',
     '--lpath=' .. build_dir .. '/?.lua',
     '--lpath=' .. root .. '/src/?.lua',
     '--lpath=' .. root .. '/runtime/lua/?.lua',
     '--lpath=' .. suite_dir .. '/?.lua',
     '--lpath=?.lua',
-  }
+    '--default-path=' .. suite_dir,
+  })
   for _, arg in ipairs(extra_args or {}) do
     args[#args + 1] = arg
   end
-  args[#args + 1] = suite_dir
 
   local handle = assert(uv.spawn(nvim_prog, {
     args = args,
     env = make_env({
       NVIM_TEST = '1',
       TEST_COLORS = '0',
+      TEST_JOBS = '2',
       VIMRUNTIME = root .. '/runtime',
       XDG_CONFIG_HOME = env_root .. '/config',
       XDG_DATA_HOME = env_root .. '/share',
@@ -92,7 +105,6 @@ local function run_harness(suite_dir, extra_args)
       NVIM_RPLUGIN_MANIFEST = env_root .. '/rplugin_manifest',
       NVIM_LOG_FILE = env_root .. '/nvim.log',
       TMPDIR = env_root .. '/tmp',
-      SYSTEM_NAME = os.getenv('SYSTEM_NAME') or uv.os_uname().sysname,
       SHELL = os.getenv('SHELL') or 'sh',
     }),
     stdio = { nil, stdout, stderr },
@@ -125,14 +137,16 @@ local function run_harness(suite_dir, extra_args)
     uv.run('once')
   end
 
-  return exit_code, table.concat(out) .. table.concat(err)
+  -- Windows CRLF => LF.
+  local output = (table.concat(out) .. table.concat(err)):gsub('\r\n', '\n')
+  return exit_code, output
 end
 
 ---@param suite_dir string
 ---@param extra_args? string[]
 local function assert_harness_passes(suite_dir, extra_args)
   local code, output = run_harness(suite_dir, extra_args)
-  eq(0, code)
+  eq(0, code, output)
   matches('PASSED', output, true)
 end
 
@@ -146,7 +160,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('defines a preload entry', function()
-            assert.Equal('leak', require('leak_mod'))
+            eq('leak', require('leak_mod'))
           end)
         end)
       ]],
@@ -154,7 +168,7 @@ describe('test harness', function()
         describe('two', function()
           it('does not see the preload entry from another file', function()
             local ok = pcall(require, 'leak_mod')
-            assert.False(ok)
+            assert(not ok)
           end)
         end)
       ]],
@@ -171,9 +185,9 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('mutates package.loaded', function()
-            assert.Equal('file', require('loaded_mod').source)
+            eq('file', require('loaded_mod').source)
             package.loaded.loaded_mod = 'leak'
-            assert.Equal('leak', require('loaded_mod'))
+            eq('leak', require('loaded_mod'))
           end)
         end)
       ]],
@@ -181,7 +195,7 @@ describe('test harness', function()
         describe('two', function()
           it('does not see package.loaded leaks from another file', function()
             local mod = require('loaded_mod')
-            assert.Equal('file', mod.source)
+            eq('file', mod.source)
           end)
         end)
       ]],
@@ -198,7 +212,7 @@ describe('test harness', function()
         describe('one', function()
           it('mutates the environment', function()
             vim.uv.os_setenv(%q, 'leak')
-            assert.Equal('leak', vim.uv.os_getenv(%q))
+            eq('leak', vim.uv.os_getenv(%q))
           end)
         end)
       ]],
@@ -209,7 +223,7 @@ describe('test harness', function()
         [[
         describe('two', function()
           it('does not see environment leaks from another file', function()
-            assert.Equal(nil, vim.uv.os_getenv(%q))
+            eq(nil, vim.uv.os_getenv(%q))
           end)
         end)
       ]],
@@ -226,14 +240,14 @@ describe('test harness', function()
         describe('one', function()
           it('mutates a global', function()
             _G.__harness_leak = 'leak'
-            assert.Equal('leak', _G.__harness_leak)
+            eq('leak', _G.__harness_leak)
           end)
         end)
       ]],
       ['two_spec.lua'] = [[
         describe('two', function()
           it('does not see global leaks from another file', function()
-            assert.Equal(nil, _G.__harness_leak)
+            eq(nil, _G.__harness_leak)
           end)
         end)
       ]],
@@ -248,14 +262,14 @@ describe('test harness', function()
         describe('one', function()
           it('mutates arg', function()
             _G.arg.__leak = 'leak'
-            assert.Equal('leak', _G.arg.__leak)
+            eq('leak', _G.arg.__leak)
           end)
         end)
       ]],
       ['two_spec.lua'] = [[
         describe('two', function()
           it('does not see arg leaks from another file', function()
-            assert.Equal(nil, _G.arg.__leak)
+            eq(nil, _G.arg.__leak)
           end)
         end)
       ]],
@@ -272,16 +286,16 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('mutates a helper-provided global', function()
-            assert.Equal('baseline', _G.helper_value)
+            eq('baseline', _G.helper_value)
             _G.helper_value = 'leak'
-            assert.Equal('leak', _G.helper_value)
+            eq('leak', _G.helper_value)
           end)
         end)
       ]],
       ['two_spec.lua'] = [[
         describe('two', function()
           it('restores the helper baseline between files', function()
-            assert.Equal('baseline', _G.helper_value)
+            eq('baseline', _G.helper_value)
           end)
         end)
       ]],
@@ -300,16 +314,16 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('mutates nested helper state in place', function()
-            assert.Equal('baseline', _G.helper_value.nested)
+            eq('baseline', _G.helper_value.nested)
             _G.helper_value.nested = 'leak'
-            assert.Equal('leak', _G.helper_value.nested)
+            eq('leak', _G.helper_value.nested)
           end)
         end)
       ]],
       ['two_spec.lua'] = [[
         describe('two', function()
           it('keeps the same nested helper table', function()
-            assert.Equal('leak', _G.helper_value.nested)
+            eq('leak', _G.helper_value.nested)
           end)
         end)
       ]],
@@ -332,14 +346,14 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('uses the helper-loaded module', function()
-            assert.Equal(1, require('helper_mod').loads)
+            eq(1, require('helper_mod').loads)
           end)
         end)
       ]],
       ['two_spec.lua'] = [[
         describe('two', function()
           it('does not reload the helper module', function()
-            assert.Equal(1, require('helper_mod').loads)
+            eq(1, require('helper_mod').loads)
           end)
         end)
       ]],
@@ -414,7 +428,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('works', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -423,7 +437,7 @@ describe('test harness', function()
 
         describe('two', function()
           it('works', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -462,10 +476,8 @@ describe('test harness', function()
         end
       end
 
-      t.write_file(
-        left .. '/same_spec.lua',
-        string.format(
-          [[
+      t.write_file(left .. '/same_spec.lua', spec_preamble .. string.format(
+        [[
         local harness = require('test.harness')
 
         harness.on_suite_end(function()
@@ -478,13 +490,10 @@ describe('test harness', function()
           it('works', function() end)
         end)
       ]],
-          marker
-        )
-      )
-      t.write_file(
-        right .. '/same_spec.lua',
-        string.format(
-          [[
+        marker
+      ))
+      t.write_file(right .. '/same_spec.lua', spec_preamble .. string.format(
+        [[
         local harness = require('test.harness')
 
         harness.on_suite_end(function()
@@ -497,9 +506,8 @@ describe('test harness', function()
           it('works', function() end)
         end)
       ]],
-          marker
-        )
-      )
+        marker
+      ))
 
       assert_harness_passes(suite_dir)
       eq('left\nright\n', t.read_file(marker))
@@ -522,7 +530,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('works', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -566,7 +574,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('works', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -599,7 +607,7 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('works', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -623,7 +631,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('starts clean', function()
-            assert.Equal(nil, _G.__repeat_leak)
+            eq(nil, _G.__repeat_leak)
           end)
         end)
       ]],
@@ -746,7 +754,7 @@ describe('test harness', function()
 
         describe('one', function()
           it('skipped', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -755,7 +763,7 @@ describe('test harness', function()
       ['two_spec.lua'] = [[
         describe('two', function()
           it('chosen', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -863,9 +871,52 @@ describe('test harness', function()
       '--filter-out=.',
     })
 
-    eq(1, code)
+    eq(2, code)
     matches('No tests matched the current selection.', output, true)
     not_matches('Running tests from', output, true)
+  end)
+
+  it('runs test groups in parallel', function()
+    local suite_dir = write_suite({
+      ['a/a_spec.lua'] = [[
+        describe('a', function()
+          it('passes', function() end)
+        end)
+      ]],
+      ['b/b_spec.lua'] = [[
+        describe('b', function()
+          it('fails', function() eq(1, 2) end)
+        end)
+      ]],
+      ['top_spec.lua'] = [[
+        describe('top', function()
+          it('passes', function() end)
+        end)
+      ]],
+    })
+    local tmp = t.tmpname(false)
+    mkdir(tmp)
+    local runner_args = { '-P' .. tmp, ('-X%s/Xtest_xdg'):format(tmp) }
+
+    local code, output = run_harness(suite_dir, {}, runner_args)
+    eq(1, code, output)
+    matches('\na +| RUN +a passes: [%d.]+ ms OK\n', output)
+    matches('\nb +| RUN +b fails: [%d.]+ ms FAIL\n', output)
+    matches(
+      '\n======== 3 tests from 3 test groups ran. PASSED 2, SKIPPED 0, FAILED 1, ERROR 0 (',
+      output,
+      true
+    )
+    matches('\nFailed test groups: b\n', output, true)
+
+    -- Groups without matching tests don't fail the run.
+    code, output = run_harness(suite_dir, { '--filter=a passes' }, runner_args)
+    eq(0, code, output)
+    matches(
+      '\n======== 1 test from 1 test group ran. PASSED 1, SKIPPED 0, FAILED 0, ERROR 0 (',
+      output,
+      true
+    )
   end)
 
   it('reports malformed filter patterns clearly before selection runs', function()
@@ -898,25 +949,19 @@ describe('test harness', function()
 
     local suite_dir = t.tmpname(false)
     mkdir(suite_dir)
-    t.write_file(
-      suite_dir .. '/one_spec.lua',
-      [[
+    t.write_file(suite_dir .. '/one_spec.lua', spec_preamble .. [[
         describe('one', function()
           it('works', function() end)
         end)
-      ]]
-    )
+      ]])
     local blocked = suite_dir .. '/blocked'
 
     mkdir(blocked)
-    t.write_file(
-      blocked .. '/two_spec.lua',
-      [[
+    t.write_file(blocked .. '/two_spec.lua', spec_preamble .. [[
         describe('two', function()
           it('is hidden behind permissions', function() end)
         end)
-      ]]
-    )
+      ]])
     finally(function()
       assert(uv.fs_chmod(blocked, 448))
     end)
@@ -1007,7 +1052,7 @@ describe('test harness', function()
 
     local code, output = run_harness(suite_dir, { '--filter', '--verbose' })
 
-    eq(1, code)
+    eq(2, code)
     matches('No tests matched the current selection.', output, true)
     not_matches('missing value for --filter', output, true)
 
@@ -1016,6 +1061,67 @@ describe('test harness', function()
     eq(1, code)
     matches('invalid value for --repeat: -1', output, true)
     not_matches('missing value for --repeat', output, true)
+  end)
+
+  it('it() rejects a non-table, non-function second argument', function()
+    eq(
+      '.../harness.lua:0: it() arg 2 must be an opts table or a function',
+      t.pcall_err(it, 'nope', 'not opts', function() end)
+    )
+  end)
+
+  it('{retries=n} reruns before_each/after_each/finally, only for the retried test', function()
+    local log = t.tmpname(false)
+    local suite_dir = write_suite({
+      ['one_spec.lua'] = ([[
+        local function log(s)
+          vim.fn.writefile({ s }, '%s', 'a')
+        end
+        describe('retry', function()
+          before_each(function() log('d-before') end)
+          after_each(function() log('d-after') end)
+          it('succeeds on the second attempt', { retries = 2 }, function(ctx)
+            finally(function() log('t1-finally' .. ctx.retry) end)
+            eq(true, ctx.retry >= 1)
+          end)
+          it('runs once', function(ctx)
+            log('t2-next' .. ctx.retry)
+          end)
+        end)
+      ]]):format(log),
+    })
+
+    local code, output = run_harness(suite_dir)
+
+    eq(0, code)
+    matches('PASSED  ', output, true)
+    not_matches('FAILED  ', output, true)
+    -- Attempt 2 succeeded so attempt 3 never ran, and the next test starts back at retry 0.
+    eq(
+      'd-before t1-finally0 d-after d-before t1-finally1 d-after d-before t2-next0 d-after',
+      table.concat(vim.fn.readfile(log), ' ')
+    )
+  end)
+
+  it('{retries=n} reports one failure after all retries are exhausted', function()
+    local suite_dir = write_suite({
+      ['one_spec.lua'] = [[
+        describe('retry', function()
+          local attempts = 0
+          before_each(function() attempts = attempts + 1 end)
+          it('never succeeds', { retries = 2 }, function()
+            error('boom on attempt ' .. attempts)
+          end)
+        end)
+      ]],
+    })
+
+    local code, output = run_harness(suite_dir)
+
+    eq(1, code)
+    matches('boom on attempt 3', output, true)
+    not_matches('boom on attempt 1', output, true)
+    matches('1 test, listed below', output, true) -- One failure, not one per attempt.
   end)
 
   it('reports test-body errors as failures', function()
@@ -1077,7 +1183,7 @@ describe('test harness', function()
       ['one_spec.lua'] = [[
         describe('one', function()
           it('equal fail', function()
-            assert.Equal(1, 2)
+            eq(1, 2)
           end)
         end)
       ]],
@@ -1220,7 +1326,7 @@ describe('test harness', function()
           end)
 
           it('afterwrap', function()
-            assert.True(true)
+            assert(true)
           end)
         end)
       ]],
@@ -1403,5 +1509,63 @@ describe('test harness', function()
 
     eq(1, code)
     matches('broken%.lua @ 3: .-one_spec%.lua %[load%]', output)
+  end)
+
+  it('can be vendored out-of-tree (for use by external projects)', function()
+    t.skip(t.is_os('win'), 'N/A: contrib/plugin_test.mk needs a POSIX shell')
+    -- Plugin layout from ":help dev-test-plugin".
+    local plugin_dir = t.tmpname(false)
+    vim.fn.mkdir(plugin_dir .. '/lua', 'p')
+    vim.fn.mkdir(plugin_dir .. '/test', 'p')
+    t.write_file(
+      plugin_dir .. '/lua/myplugin.lua',
+      'return { add = function(a, b) return a + b end }'
+    )
+    t.write_file(
+      plugin_dir .. '/test/myplugin_spec.lua',
+      [[
+      local t = require('test.testutil')
+      local n = require('test.functional.testnvim')()
+      local Screen = require('test.functional.ui.screen')
+
+      t.describe('myplugin', function()
+        t.before_each(function()
+          n.clear()
+          n.exec_lua(function()
+            vim.opt.runtimepath:append(vim.fn.getcwd())
+          end)
+        end)
+
+        t.it('works', function()
+          -- Any startup error (e.g. from loading the colorscheme) delays each test by ~1s.
+          t.eq('', n.exec_capture('messages'))
+          t.eq(2, n.exec_lua(function()
+            return require('myplugin').add(1, 1)
+          end))
+          local screen = Screen.new(20, 3)
+          n.feed('ihello')
+          screen:expect({ any = 'hello' })
+        end)
+      end)
+    ]]
+    )
+
+    local result = vim
+      .system({
+        'make',
+        '-f',
+        root .. '/contrib/plugin_test.mk',
+        'test',
+        'NVIM_PRG=' .. nvim_prog,
+        -- Download from this repo, not GitHub.
+        ('NVIM_TEST_URL=file://%s/test'):format(root),
+        -- Not inherited from the outer test run.
+        'TEST_FILE=test',
+        'TEST_FILTER=',
+      }, { cwd = plugin_dir, env = { MAKEFLAGS = '', MAKELEVEL = '' } })
+      :wait()
+    local output = result.stdout .. result.stderr
+    eq(0, result.code, output)
+    matches('PASSED', output, true)
   end)
 end)

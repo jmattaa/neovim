@@ -62,6 +62,7 @@
     .data.luaref = r })
 
 #define NIL ((Object)OBJECT_INIT)
+#define UNSET ((Object) { .type = kObjectTypeUnset })
 #define NULL_STRING ((String)STRING_INIT)
 
 #define HAS_KEY(d, typ, key) (((d)->is_set__##typ##_ & (1ULL << KEYSET_OPTIDX_##typ##__##key)) != 0)
@@ -182,10 +183,3 @@ typedef struct {
   }
 
 #include "api/private/helpers.h.generated.h"
-
-#define WITH_SCRIPT_CONTEXT(channel_id, code) \
-  do { \
-    const sctx_T save_current_sctx = api_set_sctx(channel_id); \
-    code; \
-    current_sctx = save_current_sctx; \
-  } while (0);

@@ -7,6 +7,7 @@ local lsp = vim.lsp
 local validate = vim.validate
 local util = require('vim.lsp.util')
 local npcall = vim.npcall
+local Range = require('vim.treesitter._range')
 
 local M = {}
 
@@ -35,7 +36,7 @@ local function ctx_is_valid(ctx)
     not bufnr
     or not api.nvim_buf_is_valid(bufnr)
     or api.nvim_get_current_buf() ~= bufnr
-    or vim.lsp.util.buf_versions[bufnr] ~= ctx.version
+    or lsp.util.buf_versions[bufnr] ~= ctx.version
   then
     return false
   end
@@ -51,7 +52,7 @@ local function ctx_is_valid(ctx)
     return false
   end
 
-  local cur_pos = vim.pos.cursor(bufnr, api.nvim_win_get_cursor(0))
+  local cur_pos = vim.pos.cursor(0)
   local pos = vim.pos.lsp(bufnr, p, enc)
   return cur_pos == pos
 end
@@ -196,9 +197,16 @@ function M.hover(config)
   end)
 end
 
+--- @param name vim.lsp.protocol.Method.ClientToServer.Request
+--- @param params lsp.DocumentSymbolParams|lsp.WorkspaceSymbolParams
+--- @param opts? vim.lsp.ListOpts
 local function request_with_opts(name, params, opts)
   local req_handler --- @type function?
   if opts then
+    --- @param err lsp.ResponseError?
+    --- @param result lsp.DocumentSymbol[]|lsp.SymbolInformation[]|lsp.WorkspaceSymbol[]|nil
+    --- @param ctx lsp.HandlerContext
+    --- @param config? vim.lsp.ListOpts
     req_handler = function(err, result, ctx, config)
       local client = assert(lsp.get_client_by_id(ctx.client_id))
       local handler = client.handlers[name] or lsp.handlers[name]
@@ -222,7 +230,7 @@ local function get_locations(method, context, opts)
     )
   end
 
-  local pos = opts.pos or vim.pos.cursor(0, api.nvim_win_get_cursor(0))
+  local pos = opts.pos or vim.pos.cursor(0)
   local buf = pos.buf
 
   local clients = lsp.get_clients({ method = method, bufnr = buf })
@@ -260,7 +268,7 @@ local function get_locations(method, context, opts)
       vim.list_extend(all_items, items)
     end
 
-    local name = string.gsub(method:match('textDocument/(.*)'), '(%u)', ' %1'):lower()
+    local name = string.gsub(assert(method:match('textDocument/(.*)')), '(%u)', ' %1'):lower()
     if vim.tbl_isempty(all_items) then
       vim.notify(('No %s found'):format(name), vim.log.levels.INFO)
       return
@@ -364,7 +372,7 @@ end
 ---
 --- Position on a buffer to request.
 --- (default: cursor position)
---- @field pos vim.Pos
+--- @field pos? vim.Pos
 
 --- Jumps to the declaration of the symbol under the cursor.
 --- @note Many servers do not implement this method. Generally, see |vim.lsp.buf.definition()| instead.
@@ -468,7 +476,7 @@ function M.signature_help(config)
       return
     end
 
-    local ft = vim.bo[ctx.bufnr].filetype
+    local ft = vim.bo[assert(ctx.bufnr)].filetype
     local total = #signatures
     local can_cycle = total > 1 and config.focusable ~= false
     local idx = active_signature - 1
@@ -476,7 +484,8 @@ function M.signature_help(config)
     --- @param update_win? integer
     local function show_signature(update_win)
       idx = (idx % total) + 1
-      local client, result = signatures[idx][1], signatures[idx][2]
+      local signature = assert(signatures[idx])
+      local client, result = signature[1], signature[2]
       --- @type string[]?
       local triggers =
         vim.tbl_get(client.server_capabilities, 'signatureHelpProvider', 'triggerCharacters')
@@ -540,7 +549,7 @@ end
 
 ---@param bufnr integer
 ---@param mode "v"|"V"
----@return table {start={row,col}, end={row,col}} using (1, 0) indexing
+---@return {start: [integer,integer], end: [integer,integer]} using (1, 0) indexing
 local function range_from_selection(bufnr, mode)
   -- TODO: Use `vim.fn.getregionpos()` instead.
 
@@ -579,8 +588,11 @@ end
 --- See https://microsoft.github.io/language-server-protocol/specification/#formattingOptions
 --- @field formatting_options? lsp.FormattingOptions
 ---
---- Time in milliseconds to block for formatting requests. No effect if async=true.
---- (default: `1000`)
+--- Time in milliseconds allowed for each formatting request. On timeout, cancels
+--- the request and continues with the next client. With async=true, there is no
+--- timeout unless this option is set. Responses received after the request times
+--- out are ignored.
+--- (default: `1000` for synchronous requests)
 --- @field timeout_ms? integer
 ---
 --- Restrict formatting to the clients attached to the given buffer.
@@ -611,7 +623,7 @@ end
 ---
 --- Range to format.
 --- Table must contain `start` and `end` keys with {row,col} tuples using
---- (1,0) indexing.
+--- (1,0) indexing. The end column can be -1 to format through the end of the line.
 --- Can also be a list of tables that contain `start` and `end` keys as described above,
 --- in which case `textDocument/rangesFormatting` support is required.
 --- (Default: current selection in visual mode, `nil` in other modes,
@@ -630,7 +642,7 @@ function M.format(opts)
   local mode = api.nvim_get_mode().mode
   local range = opts.range
   -- Try to use visual selection if no range is given
-  if not range and mode == 'v' or mode == 'V' then
+  if not range and (mode == 'v' or mode == 'V') then
     range = range_from_selection(bufnr, mode)
   end
 
@@ -664,17 +676,25 @@ function M.format(opts)
   local function set_range(client, params)
     ---  @param r {start:[integer,integer],end:[integer, integer]}
     local function to_lsp_range(r)
+      if r['end'][2] == -1 then
+        local end_line = api.nvim_buf_get_lines(bufnr, r['end'][1] - 1, r['end'][1], true)[1]
+        return {
+          start = vim.pos(bufnr, r.start[1] - 1, r.start[2]):to_lsp(client.offset_encoding),
+          ['end'] = vim.pos(bufnr, r['end'][1] - 1, #end_line):to_lsp(client.offset_encoding),
+        }
+      end
       return util.make_given_range_params(r.start, r['end'], bufnr, client.offset_encoding).range
     end
 
-    local ret = params --[[@as lsp.DocumentFormattingParams|lsp.DocumentRangeFormattingParams|lsp.DocumentRangesFormattingParams]]
+    --- @type lsp.DocumentFormattingParams|lsp.DocumentRangeFormattingParams|lsp.DocumentRangesFormattingParams
+    local ret = params
     if passed_multiple_ranges then
       --- @cast range {start:[integer,integer],end:[integer, integer]}[]
-      ret = params --[[@as lsp.DocumentRangesFormattingParams]]
+      --- @cast ret lsp.DocumentRangesFormattingParams
       ret.ranges = vim.tbl_map(to_lsp_range, range)
     elseif range then
       --- @cast range {start:[integer,integer],end:[integer, integer]}
-      ret = params --[[@as lsp.DocumentRangeFormattingParams]]
+      --- @cast ret lsp.DocumentRangeFormattingParams
       ret.range = to_lsp_range(range)
     end
     return ret
@@ -688,11 +708,40 @@ function M.format(opts)
         return
       end
       local params = set_range(client, util.make_formatting_params(opts.formatting_options))
-      client:request(method, params, function(...)
+      local timer = opts.timeout_ms and assert(vim.uv.new_timer())
+      local success, request_id = client:request(method, params, function(...)
+        if timer then
+          if timer:is_closing() then
+            return
+          end
+          timer:close()
+        end
         local handler = client.handlers[method] or lsp.handlers[method]
         handler(...)
         do_format(next(clients, idx))
       end, bufnr)
+      if timer and not timer:is_closing() then
+        if not success then
+          timer:close()
+          return
+        end
+        vim.uv.update_time() -- See time_watcher_start().
+        timer:start(
+          assert(opts.timeout_ms),
+          0,
+          vim.schedule_wrap(function()
+            if timer:is_closing() then
+              return
+            end
+            timer:close()
+            if request_id and client.requests[request_id] then
+              client:cancel_request(request_id)
+            end
+            vim.notify(string.format('[LSP][%s] timeout', client.name), vim.log.levels.WARN)
+            do_format(next(clients, idx))
+          end)
+        )
+      end
     end
     do_format(next(clients))
   else
@@ -787,7 +836,7 @@ function M.rename(new_name, opts)
 
     if client:supports_method('textDocument/prepareRename') then
       local params = util.make_position_params(win, client.offset_encoding)
-      ---@param result? lsp.Range|{ range: lsp.Range, placeholder: string }
+      ---@param result? lsp.PrepareRenameResult
       client:request('textDocument/prepareRename', params, function(err, result)
         if err or result == nil then
           if next(clients, idx) then
@@ -807,10 +856,8 @@ function M.rename(new_name, opts)
 
         local range ---@type vim.Range?
         if result.start then
-          ---@cast result lsp.Range
           range = vim.range.lsp(bufnr, result, client.offset_encoding)
         elseif result.range then
-          ---@cast result { range: lsp.Range, placeholder: string }
           range = vim.range.lsp(bufnr, result.range, client.offset_encoding)
         end
         if range then
@@ -832,8 +879,6 @@ function M.rename(new_name, opts)
           prompt_opts.default = result.placeholder
         elseif result.start then
           prompt_opts.default = get_text_at_range(result, client.offset_encoding)
-        elseif result.range then
-          prompt_opts.default = get_text_at_range(result.range, client.offset_encoding)
         else
           prompt_opts.default = cword
         end
@@ -1236,7 +1281,7 @@ local function on_code_action_results(results, opts)
     end
   end
 
-  ---@param choice {action: lsp.Command|lsp.CodeAction, ctx: lsp.HandlerContext}
+  ---@param choice? {action: lsp.Command|lsp.CodeAction, ctx: lsp.HandlerContext}
   local function on_user_choice(choice)
     if not choice then
       return
@@ -1264,6 +1309,8 @@ local function on_code_action_results(results, opts)
       return
     end
 
+    -- Work around incorrect union narrowing: EmmyLuaLs/emmylua-analyzer-rust#1239.
+    ---@cast action lsp.CodeAction
     if action.disabled then
       vim.notify(action.disabled.reason, vim.log.levels.ERROR)
       return
@@ -1372,14 +1419,14 @@ function M.code_action(opts)
   end
 
   lsp.buf_request_all(bufnr, 'textDocument/codeAction', function(client)
-    ---@type lsp.CodeActionParams
     local params
 
     if range then
-      assert(type(range) == 'table', 'code_action range must be a table')
-      local start = assert(range.start, 'range must have a `start` property')
-      local end_ = assert(range['end'], 'range must have a `end` property')
-      params = util.make_given_range_params(start, end_, bufnr, client.offset_encoding)
+      validate('range', range, 'table')
+      validate('range.start', range.start, 'table')
+      validate('range.end', range['end'], 'table')
+      params =
+        util.make_given_range_params(range.start, range['end'], bufnr, client.offset_encoding)
     else
       params = util.make_range_params(win, client.offset_encoding)
     end
@@ -1393,6 +1440,7 @@ function M.code_action(opts)
       local diagnostics = {}
 
       client:_provider_foreach('textDocument/diagnostic', function(cap)
+        --- @cast cap lsp.DiagnosticRegistrationOptions
         local ns_pull = lsp.diagnostic.get_namespace(client.id, true, cap.identifier)
         vim.list_extend(
           diagnostics,
@@ -1425,22 +1473,13 @@ local selection_ranges = nil
 
 ---@param range lsp.Range
 local function select_range(range)
-  local start_line = range.start.line + 1
-  local end_line = range['end'].line + 1
+  local start_line = range.start.line
+  local end_line = range['end'].line
 
   local start_col = range.start.character
   local end_col = range['end'].character
 
-  -- If the selection ends at column 0, adjust the position to the end of the previous line.
-  if end_col == 0 then
-    end_line = end_line - 1
-    local end_line_text = api.nvim_buf_get_lines(0, end_line - 1, end_line, true)[1]
-    end_col = #end_line_text
-  end
-
-  vim.fn.setpos("'<", { 0, start_line, start_col + 1, 0 })
-  vim.fn.setpos("'>", { 0, end_line, end_col, 0 })
-  vim.cmd.normal({ 'gv', bang = true })
+  Range.visual_select({ start_line, start_col, end_line, end_col })
 end
 
 ---@param range lsp.Range
@@ -1464,7 +1503,7 @@ function M.selection_range(direction, timeout_ms)
     local new_index = selection_ranges.index + direction
     selection_ranges.index = math.min(#selection_ranges.ranges, math.max(1, new_index))
 
-    select_range(selection_ranges.ranges[selection_ranges.index])
+    select_range(assert(selection_ranges.ranges[selection_ranges.index]))
     return
   end
 
@@ -1498,7 +1537,7 @@ function M.selection_range(direction, timeout_ms)
   end
 
   -- We only requested one range, thus we get the first and only response here.
-  local response = assert(result[client.id].result[1]) ---@type lsp.SelectionRange
+  local response = assert(result[client.id].result[1]) ---@type lsp.SelectionRange?
   local ranges = {} ---@type lsp.Range[]
   local lines = api.nvim_buf_get_lines(0, 0, -1, false)
 
@@ -1533,7 +1572,7 @@ function M.selection_range(direction, timeout_ms)
   if #ranges > 0 then
     local index = math.min(#ranges, math.max(1, direction))
     selection_ranges = { index = index, ranges = ranges }
-    select_range(ranges[index])
+    select_range(assert(ranges[index]))
   end
 end
 

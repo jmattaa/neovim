@@ -3,6 +3,7 @@ local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 local tt = require('test.functional.testterm')
 
+local describe, it, before_each, finally = t.describe, t.it, t.before_each, t.finally
 local assert_alive = n.assert_alive
 local feed, clear = n.feed, n.clear
 local poke_eventloop = n.poke_eventloop
@@ -16,6 +17,7 @@ local testprg = n.testprg
 local write_file = t.write_file
 local command = n.command
 local matches = t.matches
+local not_matches = t.not_matches
 local exec_lua = n.exec_lua
 local sleep = vim.uv.sleep
 local fn = n.fn
@@ -239,6 +241,9 @@ describe(':terminal buffer', function()
 
   it('requires bang (!) to close a running job #15402', function()
     eq('Vim(wqall):E948: Job still running (add ! to end the job)', pcall_err(command, 'wqall'))
+    command('redir => g:wqall_out | silent! wqall | redir END')
+    matches('E948:', api.nvim_get_var('wqall_out'))
+    not_matches('E676:', api.nvim_get_var('wqall_out'))
     for _, cmd in ipairs({ 'bdelete', '%bdelete', 'bwipeout', 'bunload' }) do
       matches(
         '^Vim%('
@@ -306,7 +311,10 @@ describe(':terminal buffer', function()
     screen:expect_unchanged()
     for i = 1, 10 do
       eq({ mode = 't', blocking = true }, api.nvim_get_mode())
-      vim.uv.sleep(15) -- Wait for the previously scheduled refresh timer to arrive
+      -- Wait for the previously scheduled refresh timer to arrive. Must comfortably exceed
+      -- terminal.c REFRESH_DELAY *plus* PTY echo round-trip; else the refresh isn't queued before
+      -- the next key and, since a partial mapping never drains main_loop.events, screen is stale.
+      vim.uv.sleep(50)
       feed('j') -- Refresh scheduled for the last 'j' and processed for the one before
       screen:expect(([[
         tty ready                                         |
@@ -339,7 +347,10 @@ describe(':terminal buffer', function()
     screen:expect_unchanged()
     for i = 1, 10 do
       eq({ mode = 'nt', blocking = true }, api.nvim_get_mode())
-      vim.uv.sleep(15) -- Wait for the previously scheduled refresh timer to arrive
+      -- Wait for the previously scheduled refresh timer to arrive. Must comfortably exceed
+      -- terminal.c REFRESH_DELAY *plus* PTY echo round-trip; else the refresh isn't queued before
+      -- the next key and, since a partial mapping never drains main_loop.events, screen is stale.
+      vim.uv.sleep(50)
       feed('j') -- Refresh scheduled for the last 'j' and processed for the one before
       screen:expect(([[
         tty ready                                         |
@@ -588,7 +599,7 @@ describe(':terminal buffer', function()
       api.nvim_input_mouse('right', 'release', '', 0, 1, 27)
       screen:expect([[
         rows: 6, cols: 25       │rows: 6, cols: 25        |
-        mo{108:use enabled}           │mo^u{108:se enabled}            |
+        mo{108:use enabled}           │mo{108:^use enabled}            |
         {108: }                       │{108: }                        |*3
         [Process suspended]     │[Process suspended]      |
         {5:-- VISUAL --}                                      |
@@ -604,7 +615,7 @@ describe(':terminal buffer', function()
         rows: 6, cols: 25       │rows: 6, cols: 25        |
         mouse enabled           │mouse enabled            |
                                 │                         |*3
-           #!!                  │   #!!^                   |
+        #!!                     │#!!^                      |
         {5:-- TERMINAL --}                                    |
       ]])
       -- Mouse is forwarded after process is resumed.
@@ -628,12 +639,30 @@ end)
 describe(':terminal buffer', function()
   before_each(clear)
 
+  it('exit emits FileChangedShell #41759', function()
+    local path = t.tmpname()
+    write_file(path, 'foo\n')
+    command('edit ' .. path)
+    command('set noautoread') -- Disable 'autoread' to exercise :checktime specifically.
+    api.nvim_buf_set_lines(0, 0, -1, true, { 'local change' })
+    n.exec('let g:fcs = 0 | autocmd FileChangedShell * let g:fcs = 1')
+    write_file(path, 'external change\n')
+
+    -- Terminal in another tab, so returning to the buffer is not what triggers the check.
+    command('tabnew')
+    fn.jobstart({ testprg('shell-test'), 'EXIT', '0' }, { term = true })
+    retry(nil, 10000, function()
+      eq(1, api.nvim_get_var('fcs'))
+    end)
+  end)
+
   it('can resume suspended PTY process running in fish', function()
     skip(is_os('win'), 'N/A for Windows')
     skip(fn.executable('fish') == 0, 'missing "fish" command')
 
     local screen = Screen.new(50, 7)
     screen:add_extra_attr_ids({
+      Blank = { background = Screen.colors.NvimLightGrey2 },
       [100] = {
         foreground = Screen.colors.NvimDarkGrey2,
         background = Screen.colors.NvimLightGrey2,
@@ -650,14 +679,13 @@ describe(':terminal buffer', function()
     command('set shell=fish termguicolors')
     command(('terminal %s -u NONE -i NONE'):format(fn.shellescape(nvim_prog)))
     command('startinsert')
-    local s0 = [[
-      {100:^                                                  }|
-      {101:~                                                 }|*3
+    screen:expect([[
+      {Blank:^                                                  }|
+      {101:~}{Blank:                                                 }|*3
       {102:[No Name]                       0,0-1          All}|
-      {100:                                                  }|
+      {Blank:                                                  }|
       {5:-- TERMINAL --}                                    |
-    ]]
-    screen:expect(s0)
+    ]])
     feed('<C-Z>')
     screen:expect([[
                                                         |*5
@@ -665,7 +693,13 @@ describe(':terminal buffer', function()
       {5:-- TERMINAL --}                                    |
     ]])
     feed('<Space>')
-    screen:expect(s0)
+    screen:expect([[
+      {Blank:^                                                  }|
+      {101:~}{Blank:                                                 }|*3
+      {102:[No Name]                       0,0-1          All}|
+      {100:                                                  }|
+      {5:-- TERMINAL --}                                    |
+    ]])
   end)
 
   it('term_close() use-after-free #4393', function()
@@ -692,6 +726,23 @@ describe(':terminal buffer', function()
       eq(termbuf, eval('g:termbuf'))
     end)
 
+    it('emits event if autocommand is created before sequence terminates', function()
+      command('autocmd! nvim.terminal TermRequest')
+      local term = api.nvim_open_term(0, {})
+      api.nvim_chan_send(term, '\027]777;part')
+
+      exec_lua([[
+        vim.api.nvim_create_autocmd('TermRequest', {
+          callback = function(ev)
+            _G.termrequest_sequence = ev.data.sequence
+          end,
+        })
+      ]])
+      api.nvim_chan_send(term, 'ial\027\\')
+
+      eq('\027]777;partial', exec_lua('return _G.termrequest_sequence'))
+    end)
+
     it('emits events for APC', function()
       local term = api.nvim_open_term(0, {})
 
@@ -715,18 +766,18 @@ describe(':terminal buffer', function()
         })
         vim.api.nvim_create_autocmd('TermRequest', {
           callback = function(ev)
-            if ev.data.sequence == '\027]11;?' then
-              table.insert(_G.input, '\027]11;rgb:0000/0000/0000\027\\')
+            if ev.data.sequence == '\027]777;?' then
+              table.insert(_G.input, '\027]777;ok\027\\')
             end
           end
         })
         return term
       ]])
-      api.nvim_chan_send(term, '\027]11;?\007\027[5n\027]11;?\007\027[5n')
+      api.nvim_chan_send(term, '\027]777;?\007\027[5n\027]777;?\007\027[5n')
       eq({
-        '\027]11;rgb:0000/0000/0000\027\\',
+        '\027]777;ok\027\\',
         '\027[0n',
-        '\027]11;rgb:0000/0000/0000\027\\',
+        '\027]777;ok\027\\',
         '\027[0n',
       }, exec_lua('return _G.input'))
     end)
@@ -757,6 +808,44 @@ describe(':terminal buffer', function()
       retry(nil, 4000, function()
         eq(true, exec_lua('return _G.result'))
       end)
+    end)
+
+    it('includes pending scrollback in cursor position', function()
+      command('autocmd! nvim.terminal TermRequest')
+      local screen = Screen.new(50, 10)
+      local term = exec_lua([[
+        _G.cursor = {}
+        local term = vim.api.nvim_open_term(0, {})
+        vim.api.nvim_create_autocmd('TermRequest', {
+          callback = function(ev)
+            _G.cursor = ev.data.cursor
+          end
+        })
+        return term
+      ]])
+      feed('a')
+
+      api.nvim_chan_send(term, string.rep('>\n', 9) .. '\027]133;D\027\\')
+      screen:expect([[
+        >                                                 |*8
+        ^                                                  |
+        {5:-- TERMINAL --}                                    |
+      ]])
+      eq({ 10, 0 }, exec_lua('return _G.cursor'))
+
+      local function expect_cursor_line(text)
+        retry(nil, nil, function()
+          local row = exec_lua('return _G.cursor[1]')
+          eq(text, api.nvim_buf_get_lines(0, row - 1, row, true)[1])
+        end)
+      end
+      -- Rows that Ghostty pruned before the request don't shift the cursor line.
+      api.nvim_set_option_value('scrollback', 10, {})
+      api.nvim_chan_send(term, string.rep('>\n', 5000) .. 'pruned\027]133;D\027\\')
+      expect_cursor_line('pruned')
+      -- The alternate screen is below the primary scrollback.
+      api.nvim_chan_send(term, '\027[?1049h\027[2;1Halt\027]133;D\027\\')
+      expect_cursor_line('alt')
     end)
 
     it('includes cursor position #31609', function()
@@ -818,7 +907,7 @@ describe(':terminal buffer', function()
       eq({ 25, 5 }, exec_lua('return _G.cursor'))
 
       api.nvim_set_option_value('scrollback', 10, {})
-      eq(19, api.nvim_buf_line_count(0))
+      eq(32, api.nvim_buf_line_count(0))
 
       api.nvim_chan_send(term, 'Hello\nworld!\027]133;D\027\\')
       screen:expect([[
@@ -829,7 +918,7 @@ describe(':terminal buffer', function()
         world!^                                            |
         {5:-- TERMINAL --}                                    |
       ]])
-      eq({ 19, 6 }, exec_lua('return _G.cursor'))
+      eq({ 33, 6 }, exec_lua('return _G.cursor'))
 
       api.nvim_chan_send(term, '\nHello\027]133;D\027\\\nworld!\n')
       screen:expect([[
@@ -841,7 +930,7 @@ describe(':terminal buffer', function()
         ^                                                  |
         {5:-- TERMINAL --}                                    |
       ]])
-      eq({ 17, 5 }, exec_lua('return _G.cursor'))
+      eq({ 34, 5 }, exec_lua('return _G.cursor'))
 
       api.nvim_chan_send(term, 'Hello\027]133;D\027\\\nworld!' .. ('\n'):rep(6))
       screen:expect([[
@@ -852,7 +941,7 @@ describe(':terminal buffer', function()
         ^                                                  |
         {5:-- TERMINAL --}                                    |
       ]])
-      eq({ 12, 5 }, exec_lua('return _G.cursor'))
+      eq({ 36, 5 }, exec_lua('return _G.cursor'))
 
       api.nvim_chan_send(term, 'Hello\027]133;D\027\\\nworld!' .. ('\n'):rep(8))
       screen:expect([[
@@ -861,7 +950,7 @@ describe(':terminal buffer', function()
         ^                                                  |
         {5:-- TERMINAL --}                                    |
       ]])
-      eq({ 10, 5 }, exec_lua('return _G.cursor'))
+      eq({ 43, 5 }, exec_lua('return _G.cursor'))
 
       api.nvim_chan_send(term, 'Hello\027]133;D\027\\\nworld!' .. ('\n'):rep(20))
       screen:expect([[
@@ -869,7 +958,7 @@ describe(':terminal buffer', function()
         ^                                                  |
         {5:-- TERMINAL --}                                    |
       ]])
-      eq({ -2, 5 }, exec_lua('return _G.cursor'))
+      eq({ 52, 5 }, exec_lua('return _G.cursor'))
     end)
 
     it('does not cause hang in vim.wait() #32753', function()
@@ -926,6 +1015,33 @@ describe(':terminal buffer', function()
     end)
   end)
 
+  it('reports color scheme queries', function()
+    local function assert_color_scheme(background, response)
+      command('enew!')
+      command('set background=' .. background)
+      local term = exec_lua(function()
+        _G.input_data = ''
+        return vim.api.nvim_open_term(0, {
+          on_input = function(_, _, _, data)
+            _G.input_data = _G.input_data .. data
+          end,
+        })
+      end)
+
+      api.nvim_chan_send(term, '\027[?996n')
+      eq(response, exec_lua('return _G.input_data'))
+      return term
+    end
+
+    assert_color_scheme('dark', '\027[?997;1n')
+    local term = assert_color_scheme('light', '\027[?997;2n')
+
+    -- Kitty graphics not supported. No reply to the "support query", only to the DA1. #32189
+    exec_lua('_G.input_data = ""')
+    api.nvim_chan_send(term, '\027_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\027\\\027[c')
+    matches('^\027%[%?[%d;]+c$', exec_lua('return _G.input_data'))
+  end)
+
   it('no heap-buffer-overflow when using jobstart("echo",{term=true}) #3161', function()
     local testfilename = 'Xtestfile-functional-terminal-buffers_spec'
     write_file(testfilename, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa')
@@ -952,7 +1068,7 @@ describe(':terminal buffer', function()
     local composing = ('a̳'):sub(2)
     api.nvim_chan_send(chan, 'a' .. composing:rep(20))
     retry(nil, nil, function()
-      eq('a' .. composing:rep(14), api.nvim_get_current_line())
+      eq('a' .. composing:rep(15), api.nvim_get_current_line())
     end)
   end)
 
@@ -967,6 +1083,33 @@ describe(':terminal buffer', function()
       {5:-- TERMINAL --}                                    |
     ]])
     eq('🏴‍☠️ yarrr', api.nvim_get_current_line())
+  end)
+
+  it('keeps grapheme clustering after a full reset (RIS)', function()
+    local screen = Screen.new(50, 7)
+    feed 'i'
+    local chan = api.nvim_open_term(0, {})
+    api.nvim_chan_send(chan, '\027c🏴‍☠️ yarrr')
+    screen:expect([[
+      🏴‍☠️ yarrr^                                          |
+                                                        |*5
+      {5:-- TERMINAL --}                                    |
+    ]])
+    eq('🏴‍☠️ yarrr', api.nvim_get_current_line())
+  end)
+
+  it('[Process exited] message does not hide last line #42334', function()
+    local screen = Screen.new(50, 7)
+    local chan = api.nvim_open_term(0, {})
+    api.nvim_chan_send(chan, ('meow\r\n'):rep(10) .. 'LAST LINE')
+    fn.chanclose(chan)
+    feed('i')
+    screen:expect([[
+      meow                                              |*4
+      LAST LINE                                         |
+      ^[Terminal closed]                                 |
+      {5:-- TERMINAL --}                                    |
+    ]])
   end)
 
   it('handles split UTF-8 sequences #16245', function()
@@ -1003,11 +1146,29 @@ describe(':terminal buffer', function()
   local function check_term_rep(subcmd, count, scrollback)
     local screen = Screen.new(50, 7)
     api.nvim_set_option_value('scrollback', scrollback, {})
-    api.nvim_create_autocmd('TermClose', { command = 'let g:did_termclose = 1' })
+    local ns = api.nvim_create_namespace('nvim.terminal.exitmsg')
+    exec_lua(function()
+      vim.api.nvim_create_autocmd('TermClose', {
+        callback = function(ev)
+          vim.g.did_termclose = {
+            buftype = vim.bo[ev.buf].buftype,
+            exitmsg = #vim.api.nvim_buf_get_extmarks(ev.buf, ns, 0, -1, {}),
+            deferred = #vim.api.nvim_get_autocmds({ event = 'TermOpen', buf = ev.buf }),
+          }
+        end,
+      })
+    end)
     fn.jobstart({ testprg('shell-test'), subcmd, count, 'TEST' }, { term = true })
     retry(nil, 10000 + count, function()
-      eq(1, api.nvim_get_var('did_termclose'))
+      eq(1, fn.exists('g:did_termclose'))
     end)
+    -- If this passes but the screen lacks the exit message, then it was placed but not drawn.
+    -- If it fails, `did_termclose` shows what the default TermClose handler did. #43157
+    eq(
+      { { 1, api.nvim_buf_line_count(0) - 1, 0 } },
+      api.nvim_buf_get_extmarks(0, ns, 0, -1, {}),
+      vim.inspect(api.nvim_get_var('did_termclose'))
+    )
     feed('i')
     screen:expect(([[
       %d: TEST{MATCH: +}|
@@ -1019,7 +1180,13 @@ describe(':terminal buffer', function()
       {5:-- TERMINAL --}                                    |
     ]]):format(count - 5, count - 4, count - 3, count - 2, count - 1))
     local lines = api.nvim_buf_get_lines(0, 0, -1, true)
-    local start = math.max(count + 1 - scrollback - 6, 0)
+    local start = tonumber(lines[1]:match('^(%d+): TEST$'))
+    assert(start)
+    if scrollback < count then
+      eq(true, start > 0)
+    else
+      eq(0, start)
+    end
     for i = start, count - 1 do
       eq(('%d: TEST'):format(i), lines[i - start + 1])
     end
@@ -1089,13 +1256,13 @@ describe(':terminal buffer', function()
     local screen = Screen.new(50, 7)
     feed 'i'
     local chan = api.nvim_open_term(0, {})
-    api.nvim_chan_send(chan, '\239\187\191') -- '\xef\xbb\xbf'
+    api.nvim_chan_send(chan, '\239\191\191') -- U+FFFF
     screen:expect([[
-      {18:<feff>}^                                            |
+      {18:<ffff>}^                                            |
                                                         |*5
       {5:-- TERMINAL --}                                    |
     ]])
-    eq('\239\187\191', api.nvim_get_current_line())
+    eq('\239\191\191', api.nvim_get_current_line())
   end)
 
   it("handles bell respecting 'belloff' and 'visualbell'", function()
@@ -1466,6 +1633,15 @@ describe(':terminal buffer', function()
     eq(oldbuf, buffilepost_bufs[1][1])
     matches('^term://', buffilepost_bufs[1][2])
   end)
+
+  it('double width char does not crash 1-wide terminal #41856', function()
+    command('botright vnew')
+    local screen = Screen.new(50, 7)
+    local chan = api.nvim_open_term(0, {})
+    screen:try_resize(25, 7)
+    api.nvim_chan_send(chan, 'キ')
+    assert_alive()
+  end)
 end)
 
 describe('on_lines does not emit out-of-bounds line indexes when', function()
@@ -1525,6 +1701,26 @@ describe('terminal input', function()
   it('<C-Space> is sent as NUL byte', function()
     feed('aaa<C-Space>bbb')
     eq('aaa\0bbb', exec_lua([[return _G.input_data]]))
+    -- Alt is an ESC prefix for a simplified control key.
+    command('tnoremap <F2> <M-C-a>')
+    feed('<F2>')
+    eq('aaa\0bbb\027\001', exec_lua([[return _G.input_data]]))
+  end)
+
+  it('sends normal-mode keypad keys as generated text', function()
+    feed('<KP0><KP1><KP3><KP5><KP7><KP9>')
+    feed('<KPPeriod><KPDiv><KPMult><KPMinus><KPPlus><KPComma><KPEquals>')
+    eq('013579./*-+,=', exec_lua([[return _G.input_data]]))
+  end)
+
+  it('sends super-modified keys', function()
+    feed('<D-Left>')
+    eq('\027[1;9D', exec_lua([[return _G.input_data]]))
+
+    api.nvim_chan_send(chan, '\027[>1u')
+    poke_eventloop()
+    feed('<D-w>')
+    eq('\027[1;9D\027[119;9u', exec_lua([[return _G.input_data]]))
   end)
 
   it('unknown special keys are not sent', function()
@@ -1579,7 +1775,7 @@ describe('terminal input', function()
     })
     screen:expect([[
       ^                                                  |
-      {100:~                                                 }|*3
+      {100:~}                                                 |*3
       {3:[No Name]                       0,0-1          All}|
                                                         |
       {5:-- TERMINAL --}                                    |
@@ -1594,7 +1790,9 @@ describe('terminal input', function()
       '<BS>',
       '<S-Tab>',
       '<Insert>',
+      '<S-Insert>',
       '<Del>',
+      '<S-Del>',
       '<PageUp>',
       '<PageDown>',
       '<S-Up>',
@@ -1618,30 +1816,40 @@ describe('terminal input', function()
       '<C-LeftMouse><0,0>',
       '<C-LeftDrag><0,1>',
       '<C-LeftRelease><0,1>',
+      '<LeftMouse><0,1>',
+      '<LeftRelease><0,1>',
       '<2-LeftMouse><0,1>',
       '<2-LeftDrag><0,0>',
       '<2-LeftRelease><0,0>',
       '<M-MiddleMouse><0,0>',
       '<M-MiddleDrag><0,1>',
       '<M-MiddleRelease><0,1>',
+      '<MiddleMouse><0,1>',
+      '<MiddleRelease><0,1>',
       '<2-MiddleMouse><0,1>',
       '<2-MiddleDrag><0,0>',
       '<2-MiddleRelease><0,0>',
       '<S-RightMouse><0,0>',
       '<S-RightDrag><0,1>',
       '<S-RightRelease><0,1>',
+      '<RightMouse><0,1>',
+      '<RightRelease><0,1>',
       '<2-RightMouse><0,1>',
       '<2-RightDrag><0,0>',
       '<2-RightRelease><0,0>',
       '<S-X1Mouse><0,0>',
       '<S-X1Drag><0,1>',
       '<S-X1Release><0,1>',
+      '<X1Mouse><0,1>',
+      '<X1Release><0,1>',
       '<2-X1Mouse><0,1>',
       '<2-X1Drag><0,0>',
       '<2-X1Release><0,0>',
       '<S-X2Mouse><0,0>',
       '<S-X2Drag><0,1>',
       '<S-X2Release><0,1>',
+      '<X2Mouse><0,1>',
+      '<X2Release><0,1>',
       '<2-X2Mouse><0,1>',
       '<2-X2Drag><0,0>',
       '<2-X2Release><0,0>',
@@ -1656,6 +1864,7 @@ describe('terminal input', function()
     }
     -- FIXME: The escape sequence to enable kitty keyboard mode doesn't work on Windows
     if not is_os('win') then
+      table.insert(keys, '<S-BS>')
       table.insert(keys, '<C-I>')
       table.insert(keys, '<C-M>')
       table.insert(keys, '<C-[>')
@@ -1664,7 +1873,7 @@ describe('terminal input', function()
       feed(key)
       screen:expect(([[
                                                           |
-        {100:~                                                 }|*3
+        {100:~}                                                 |*3
         {3:[No Name]                       0,0-1          All}|
         %s^ {MATCH: *}|
         {5:-- TERMINAL --}                                    |
@@ -1744,7 +1953,7 @@ end
 describe('termopen() (deprecated alias to `jobstart(…,{term=true})`)', function()
   before_each(clear)
 
-  it('disallowed when textlocked and in cmdwin buffer', function()
+  it('disallowed when textlocked', function()
     command("autocmd TextYankPost <buffer> ++once call termopen('foo')")
     matches(
       'Vim%(call%):E565: Not allowed to change text or change window$',
@@ -1752,10 +1961,7 @@ describe('termopen() (deprecated alias to `jobstart(…,{term=true})`)', functio
     )
 
     feed('q:')
-    eq(
-      'Vim:E11: Invalid in command-line window; <CR> executes, CTRL-C quits',
-      pcall_err(fn.termopen, 'bar')
-    )
+    eq('Vim:jobstart(...,{term=true}) requires unmodified buffer', pcall_err(fn.termopen, 'bar'))
   end)
 end)
 

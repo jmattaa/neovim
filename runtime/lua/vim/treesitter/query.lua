@@ -12,6 +12,9 @@ local EXTENDS_FORMAT = '^;+%s*extends%s*$'
 
 local M = {}
 
+---@type table<string, TSDirective>
+local builtin_directive_handlers
+
 ---Parsed query, see |vim.treesitter.query.parse()|
 ---
 ---@class vim.treesitter.Query
@@ -19,12 +22,14 @@ local M = {}
 ---@field captures string[] list of (unique) capture names defined in query
 ---@field info vim.treesitter.QueryInfo query context (e.g. captures, predicates, directives)
 ---@field has_conceal_line boolean whether the query sets conceal_lines metadata
+---@field has_conceal boolean whether the query can conceal text or override conceal
 ---@field has_combined_injections boolean whether the query contains combined injections
 ---@field query TSQuery userdata query object
 ---@field private _processed_patterns table<integer, vim.treesitter.query.ProcessedPattern>
 local Query = {}
 Query.__index = Query
 
+---@param name string
 local function is_directive(name)
   return string.sub(name, -1) == '!'
 end
@@ -41,21 +46,26 @@ end
 ---@class vim.treesitter.query.ProcessedPattern {
 ---@field predicates vim.treesitter.query.ProcessedPredicate[]
 ---@field directives vim.treesitter.query.ProcessedDirective[]
+---@field set_only boolean whether there are no predicates and only `set!` directives
 
 --- Splits the query patterns into predicates and directives.
 function Query:_process_patterns()
   self._processed_patterns = {}
+  self.has_conceal = vim.list_contains(self.captures, 'noconceal')
 
   for k, pattern_list in pairs(self.info.patterns) do
     ---@type vim.treesitter.query.ProcessedPredicate[]
     local predicates = {}
     ---@type vim.treesitter.query.ProcessedDirective[]
     local directives = {}
+    local set_only = true
 
     for _, pattern in ipairs(pattern_list) do
       -- Note: tree-sitter strips the leading # from predicates for us.
       local pred_name = pattern[1]
       ---@cast pred_name string
+
+      set_only = set_only and pred_name == 'set!'
 
       if is_directive(pred_name) then
         table.insert(directives, pattern)
@@ -64,6 +74,13 @@ function Query:_process_patterns()
         end
         if vim.deep_equal(pattern, { 'set!', 'conceal_lines', '' }) then
           self.has_conceal_line = true
+        end
+        -- Custom directives can set conceal metadata at either level.
+        if
+          (pred_name == 'set!' and (pattern[2] == 'conceal' or pattern[3] == 'conceal'))
+          or not builtin_directive_handlers[pred_name]
+        then
+          self.has_conceal = true
         end
       else
         local should_match = true
@@ -75,7 +92,8 @@ function Query:_process_patterns()
       end
     end
 
-    self._processed_patterns[k] = { predicates = predicates, directives = directives }
+    self._processed_patterns[k] =
+      { predicates = predicates, directives = directives, set_only = set_only }
   end
 end
 
@@ -129,6 +147,8 @@ local function dedupe_files(files)
   return result
 end
 
+--- @param filename string
+--- @param read_quantifier '*a'|'*l'
 local function safe_read(filename, read_quantifier)
   local file, err = io.open(filename, 'r')
   if not file then
@@ -141,6 +161,9 @@ end
 
 --- Adds {ilang} to {base_langs}, only if {ilang} is different than {lang}
 ---
+---@param base_langs string[]
+---@param lang string
+---@param ilang string
 ---@return boolean true If lang == ilang
 local function add_included_lang(base_langs, lang, ilang)
   if lang == ilang then
@@ -385,7 +408,7 @@ end, false)
 --- handling the "any" vs "all" semantics. They are called from the
 --- predicate_handlers table with the appropriate arguments for each predicate.
 local impl = {
-  --- @param match table<integer,TSNode[]>
+  --- @param match table<integer,TSNode[]?>
   --- @param source integer|string
   --- @param predicate any[]
   --- @param any boolean
@@ -395,21 +418,19 @@ local impl = {
       return true
     end
 
+    local str ---@type string
+    if type(predicate[3]) == 'string' then
+      -- (#eq? @aa "foo")
+      str = predicate[3]
+    else
+      -- (#eq? @aa @bb)
+      local other = assert(match[predicate[3]])
+      assert(#other == 1, '#eq? does not support comparison with captures on multiple nodes')
+      str = vim.treesitter.get_node_text(other[1], source)
+    end
+
     for _, node in ipairs(nodes) do
-      local node_text = vim.treesitter.get_node_text(node, source)
-
-      local str ---@type string
-      if type(predicate[3]) == 'string' then
-        -- (#eq? @aa "foo")
-        str = predicate[3]
-      else
-        -- (#eq? @aa @bb)
-        local other = assert(match[predicate[3]])
-        assert(#other == 1, '#eq? does not support comparison with captures on multiple nodes')
-        str = vim.treesitter.get_node_text(other[1], source)
-      end
-
-      local res = str ~= nil and node_text == str
+      local res = str ~= nil and vim.treesitter.get_node_text(node, source) == str
       if any and res then
         return true
       elseif not any and not res then
@@ -445,6 +466,7 @@ local impl = {
 
   ['match'] = (function()
     local magic_prefixes = { ['\\v'] = true, ['\\m'] = true, ['\\M'] = true, ['\\V'] = true }
+    --- @param str string
     local function check_magic(str)
       if string.len(str) < 2 or magic_prefixes[string.sub(str, 1, 2)] then
         return str
@@ -548,6 +570,7 @@ local predicate_handlers = {
     return impl['contains'](match, source, predicate, true)
   end,
 
+  --- @param predicate any[] & { string_set?: table<string, boolean> }
   ['any-of?'] = function(match, _, source, predicate)
     local nodes = match[predicate[2]]
     if not nodes or #nodes == 0 then
@@ -559,7 +582,7 @@ local predicate_handlers = {
 
       -- Since 'predicate' will not be used by callers of this function, use it
       -- to store a string set built from the list of words to check against.
-      local string_set = predicate['string_set'] --- @type table<string, boolean>
+      local string_set = predicate['string_set']
       if not string_set then
         string_set = {}
         for i = 3, #predicate do
@@ -597,8 +620,12 @@ local predicate_handlers = {
     end
 
     for _, node in ipairs(nodes) do
-      if vim.list_contains({ unpack(predicate, 3) }, node:parent():type()) then
-        return true
+      local parent = node:parent()
+      local parent_type = parent and parent:type()
+      for i = 3, #predicate do
+        if predicate[i] == parent_type then
+          return true
+        end
       end
     end
     return false
@@ -714,34 +741,38 @@ local directive_handlers = {
     local end_idx = #node_text
     local start_idx = 1
 
+    local end_line = node_text[end_idx]
     if trim_end_lines then
-      while end_idx > 0 and node_text[end_idx]:find('^%s*$') do
+      while end_line and end_line:find('^%s*$') do
         end_idx = end_idx - 1
+        end_line = node_text[end_idx]
         end_row = end_row - 1
         -- set the end position to the last column of the next line, or 0 if we just trimmed the
         -- last line
-        end_col = end_idx > 0 and #node_text[end_idx] or 0
+        end_col = end_line and #end_line or 0
       end
     end
     if trim_end_cols then
-      if end_idx == 0 then
+      if not end_line then
         end_row = start_row
         end_col = start_col
       else
-        local whitespace_start = node_text[end_idx]:find('(%s*)$')
+        local whitespace_start = assert(end_line:find('(%s*)$'))
         end_col = (whitespace_start - 1) + (end_idx == 1 and start_col or 0)
       end
     end
 
+    local start_line = node_text[start_idx]
     if trim_start_lines then
-      while start_idx <= end_idx and node_text[start_idx]:find('^%s*$') do
+      while start_idx <= end_idx and assert(start_line):find('^%s*$') do
         start_idx = start_idx + 1
+        start_line = node_text[start_idx]
         start_row = start_row + 1
         start_col = 0
       end
     end
-    if trim_start_cols and node_text[start_idx] then
-      local _, whitespace_end = node_text[start_idx]:find('^(%s*)')
+    if trim_start_cols and start_line then
+      local _, whitespace_end = start_line:find('^(%s*)')
       whitespace_end = whitespace_end or 0
       start_col = (start_idx == 1 and start_col or 0) + whitespace_end
     end
@@ -753,6 +784,9 @@ local directive_handlers = {
     end
   end,
 }
+
+---@nodoc
+builtin_directive_handlers = vim.tbl_extend('force', {}, directive_handlers)
 
 --- @class vim.treesitter.query.add_predicate.Opts
 --- @inlinedoc
@@ -828,7 +862,7 @@ end
 ---@param captures table<integer, TSNode[]>
 ---@param source integer|string
 ---@return boolean whether the predicates match
-function Query:_match_predicates(predicates, pattern_i, captures, source)
+function Query._match_predicates(predicates, pattern_i, captures, source)
   for _, predicate in ipairs(predicates) do
     local processed_name = predicate[1]
     local should_match = predicate[2]
@@ -854,7 +888,7 @@ end
 ---@param source integer|string
 ---@param captures table<integer, TSNode[]>
 ---@return vim.treesitter.query.TSMetadata metadata
-function Query:_apply_directives(directives, pattern_i, captures, source)
+function Query._apply_directives(_, directives, pattern_i, captures, source)
   ---@type vim.treesitter.query.TSMetadata
   local metadata = {}
 
@@ -954,6 +988,8 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
   ---@type table<integer, vim.treesitter.query.TSMetadata>
   local match_cache = {}
 
+  ---@param end_line? integer
+  ---@param end_col? integer
   local function iter(end_line, end_col)
     local capture, captured_node, match = cursor:next_capture()
 
@@ -963,7 +999,7 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
 
     local match_id, pattern_i = match:info()
 
-    --- @type vim.treesitter.query.TSMetadata
+    --- @type vim.treesitter.query.TSMetadata?
     local metadata
     if match_id <= highest_cached_match_id then
       metadata = match_cache[match_id]
@@ -974,10 +1010,14 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
 
       local processed_pattern = self._processed_patterns[pattern_i]
       if processed_pattern then
-        local captures = match:captures()
+        -- The builtin `set!` does not use the captures, so skip creating them.
+        local captures = processed_pattern.set_only
+            and directive_handlers['set!'] == builtin_directive_handlers['set!']
+            and {}
+          or match:captures()
 
         local predicates = processed_pattern.predicates
-        if not self:_match_predicates(predicates, pattern_i, captures, source) then
+        if not self._match_predicates(predicates, pattern_i, captures, source) then
           cursor:remove_match(match_id)
 
           local row, col = captured_node:range()
@@ -995,7 +1035,7 @@ function Query:iter_captures(node, source, start_row, end_row, opts)
             return nil, captured_node, nil, nil
           end
 
-          return iter(end_line) -- tail call: try next match
+          return iter(end_line, end_col) -- tail call: try next match
         end
 
         local directives = processed_pattern.directives
@@ -1038,11 +1078,13 @@ end
 ---@param node TSNode under which the search will occur
 ---@param source (integer|string) Source buffer or string to search
 ---@param start? integer Starting line for the search. Defaults to `node:start()`.
----@param stop? integer Stopping line for the search (end-exclusive). Defaults to `node:end_()`.
+---@param stop? integer Stopping line for the search (end-exclusive, unless `end_col` is provided). Defaults to `node:end_()`.
 ---@param opts? table Optional keyword arguments:
+---   - end_col (integer) Stopping column for the search (end-exclusive).
 ---   - match_limit (integer) Set the maximum number of in-progress matches (Default: none).
 ---   - max_start_depth (integer) if non-zero, sets the maximum start depth
 ---     for each match. This is used to prevent traversing too deep into a tree.
+---   - start_col (integer) Starting column for the search.
 ---
 ---@return (fun(): integer, table<integer, TSNode[]>, vim.treesitter.query.TSMetadata, TSTree): pattern-id, match, metadata, tree
 function Query:iter_matches(node, source, start, stop, opts)
@@ -1057,9 +1099,9 @@ function Query:iter_matches(node, source, start, stop, opts)
   local tree = node:tree()
   local cursor = vim._create_ts_querycursor(node, self.query, {
     start_row = start,
-    start_col = 0,
+    start_col = opts.start_col or 0,
     end_row = stop,
-    end_col = 0,
+    end_col = opts.end_col or 0,
     max_start_depth = opts.max_start_depth,
     match_limit = opts.match_limit,
   })
@@ -1079,7 +1121,7 @@ function Query:iter_matches(node, source, start, stop, opts)
     local metadata = {}
     if processed_pattern then
       local predicates = processed_pattern.predicates
-      if not self:_match_predicates(predicates, pattern_i, captures, source) then
+      if not self._match_predicates(predicates, pattern_i, captures, source) then
         cursor:remove_match(match_id)
         return iter() -- tail call: try next match
       end
@@ -1102,7 +1144,7 @@ end
 --- @field langs? string|string[]
 ---
 --- Just clear current lint errors
---- @field clear boolean
+--- @field clear? boolean
 
 --- Lint treesitter queries using installed parser, or clear lint errors.
 ---
@@ -1131,7 +1173,7 @@ end
 --- Use via
 ---
 --- ```lua
---- vim.bo.omnifunc = 'v:lua.vim.treesitter.query.omnifunc'
+--- vim.bo.omnifunc = vim.treesitter.query.omnifunc
 --- ```
 ---
 --- @param findstart 0|1

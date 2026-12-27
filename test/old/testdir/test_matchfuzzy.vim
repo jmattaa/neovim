@@ -111,6 +111,18 @@ func Test_matchfuzzy()
   let &encoding = save_enc
 endfunc
 
+" The "text_cb" callback cannot change the List.  Freeing the current item
+" was only detected with valgrind or ASan.
+func Test_matchfuzzy_text_cb_change_list()
+  let g:fl = [{'t': 'ab'}, {'t': 'ac'}, {'t': 'ad'}]
+  call assert_fails("call matchfuzzy(g:fl, 'a', {'text_cb': {d -> remove(g:fl, 0).t}})", 'E742:')
+  call assert_fails("call matchfuzzypos(g:fl, 'a', {'text_cb': {d -> execute('unlockvar g:fl') .. remove(g:fl, 0).t}})", 'E742:')
+  call assert_equal(3, len(g:fl))
+  call assert_equal(0, islocked('g:fl'))
+  call assert_equal([{'t': 'ab'}], matchfuzzy(g:fl, 'ab', {'text_cb': {d -> d.t}}))
+  unlet g:fl
+endfunc
+
 " Test for the matchfuzzypos() function
 func Test_matchfuzzypos()
   call assert_equal([['curl', 'world'], [[2,3], [2,3]], [990, 985]], matchfuzzypos(['world', 'curl'], 'rl'))
@@ -342,7 +354,7 @@ func Test_matchfuzzy_long_multiword_no_overflow()
   call assert_equal([[], [], []], matchfuzzypos([word], pat_overflow))
 endfunc
 
-func Test_matchfuzzy_long_candidate()
+func Test_matchfuzzy_oversized_candidate()
   let str = repeat('a', 1024) .. 'z'
   call assert_equal([], matchfuzzy([str], 'az'))
   call assert_equal([[], [], []], matchfuzzypos([str], 'az'))
@@ -357,6 +369,10 @@ func Test_matchfuzzy_long_candidate()
   let e = matchfuzzypos([edge], 'aa')
   call assert_equal([edge], e[0])
   call assert_equal([0, 1023], e[1][0])
+
+  let cand = 'x' .. repeat('a', 1024)
+  call assert_equal([], matchfuzzy([cand], repeat('a', 1024)))
+  call assert_equal([[], [], []], matchfuzzypos([cand], repeat('a', 1024)))
 endfunc
 
 func Test_matchfuzzy_long_candidate_mbyte()

@@ -2,6 +2,8 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each, after_each, setup, finally =
+  t.describe, t.it, t.before_each, t.after_each, t.setup, t.finally
 local eq = t.eq
 local clear = n.clear
 local command = n.command
@@ -51,13 +53,6 @@ describe('vim.secure', function()
     end)
 
     it('regular file', function()
-      screen:set_default_attr_ids({
-        [1] = { bold = true, foreground = Screen.colors.Blue1 },
-        [2] = { bold = true, reverse = true },
-        [3] = { bold = true, foreground = Screen.colors.SeaGreen },
-        [4] = { reverse = true },
-      })
-
       local cwd = fn.getcwd()
       local msg = 'exrc: Found untrusted code. To enable it, choose (v)iew then run `:trust`:'
       local path = vim.fs.joinpath(cwd, 'Xfile')
@@ -67,11 +62,11 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xfile'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: *}|
-        {3:]] .. path .. [[}{MATCH: *}|
-        {3:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: *}|
+        {6:]] .. path .. [[}{MATCH: *}|
+        {6:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
       ]])
       feed('d')
       screen:expect([[
@@ -89,21 +84,21 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xfile'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: *}|
-        {3:]] .. path .. [[}{MATCH: *}|
-        {3:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: *}|
+        {6:]] .. path .. [[}{MATCH: *}|
+        {6:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
       ]])
       feed('v')
       feed(':trust<CR>')
       screen:expect([[
         ^let g:foobar = 42{MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xfile') .. [[ [RO]{MATCH: +}}|
+        {3:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xfile') .. [[ [RO]{MATCH: +}}|
         {MATCH: +}|
         {1:~{MATCH: +}}|
-        {4:[No Name]{MATCH: +}}|
+        {2:[No Name]{MATCH: +}}|
         Allowed in trust database: "]] .. vim.fs.joinpath(cwd, 'Xfile') .. [["{MATCH: +}|
       ]])
       -- close the split for the next test below.
@@ -119,11 +114,11 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xfile'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: *}|
-        {3:]] .. path .. [[}{MATCH: *}|
-        {3:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: *}|
+        {6:]] .. path .. [[}{MATCH: *}|
+        {6:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
       ]])
       feed('i')
       screen:expect([[
@@ -139,20 +134,20 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xfile'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: +}|
-        {3:]] .. path .. [[}{MATCH: *}|
-        {3:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: +}|
+        {6:]] .. path .. [[}{MATCH: *}|
+        {6:[i]gnore, (v)iew, (d)eny: }^{MATCH: +}|
       ]])
       feed('v')
       screen:expect([[
         ^let g:foobar = 42{MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xfile') .. [[ [RO]{MATCH: +}}|
+        {3:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xfile') .. [[ [RO]{MATCH: +}}|
         {MATCH: +}|
         {1:~{MATCH: +}}|
-        {4:[No Name]{MATCH: +}}|
+        {2:[No Name]{MATCH: +}}|
         {MATCH: +}|
       ]])
 
@@ -165,13 +160,6 @@ describe('vim.secure', function()
     end)
 
     it('directory', function()
-      screen:set_default_attr_ids({
-        [1] = { bold = true, foreground = Screen.colors.Blue1 },
-        [2] = { bold = true, reverse = true },
-        [3] = { bold = true, foreground = Screen.colors.SeaGreen },
-        [4] = { reverse = true },
-      })
-
       local cwd = fn.getcwd()
       local msg =
         'exrc: Found untrusted code. DIRECTORY trust is decided only by name, not contents:'
@@ -182,11 +170,11 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xdir'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: +}|
-        {3:]] .. path .. [[}{MATCH: +}|
-        {3:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: +}|
+        {6:]] .. path .. [[}{MATCH: +}|
+        {6:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
       ]])
       feed('d')
       screen:expect([[
@@ -204,11 +192,11 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xdir'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: +}|
-        {3:]] .. path .. [[}{MATCH: +}|
-        {3:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: +}|
+        {6:]] .. path .. [[}{MATCH: +}|
+        {6:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
       ]])
       feed('a')
       screen:expect([[
@@ -228,11 +216,11 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xdir'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: +}|
-        {3:]] .. path .. [[}{MATCH: +}|
-        {3:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: +}|
+        {6:]] .. path .. [[}{MATCH: +}|
+        {6:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
       ]])
       feed('i')
       screen:expect([[
@@ -248,20 +236,20 @@ describe('vim.secure', function()
       screen:expect([[
         {MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:{MATCH: +}}|
+        {3:{MATCH: +}}|
         :lua vim.secure.read('Xdir'){MATCH: +}|
-        {3:]] .. msg .. [[}{MATCH: +}|
-        {3:]] .. path .. [[}{MATCH: +}|
-        {3:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
+        {6:]] .. msg .. [[}{MATCH: +}|
+        {6:]] .. path .. [[}{MATCH: +}|
+        {6:[i]gnore, (v)iew, (d)eny, (a)llow: }^{MATCH: +}|
       ]])
       feed('v')
       screen:expect([[
         ^{MATCH: +}|
         {1:~{MATCH: +}}|*2
-        {2:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xdir') .. [[ [RO]{MATCH: +}}|
+        {3:]] .. vim.fs.joinpath(fn.fnamemodify(cwd, ':~'), 'Xdir') .. [[ [RO]{MATCH: +}}|
         {MATCH: +}|
         {1:~{MATCH: +}}|
-        {4:[No Name]{MATCH: +}}|
+        {2:[No Name]{MATCH: +}}|
         {MATCH: +}|
       ]])
 
@@ -295,6 +283,67 @@ describe('vim.secure', function()
       -- The file is opened in a [RO] split with its literal name.
       eq(true, api.nvim_get_option_value('readonly', {}))
       eq(evil, vim.fs.basename(api.nvim_buf_get_name(0)))
+    end)
+
+    it('security: rejects path/filename containing control chars (\\n, \\t)', function()
+      local cwd = vim.fs.normalize(fn.getcwd())
+      local victim = vim.fs.joinpath(cwd, 'Xdir', '.nvim.lua')
+      t.write_file(victim, 'vim.g.secure_poc = 42\n')
+      local hash = fn.sha256(assert(read_file(victim)))
+      -- Record "! <cwd>/Xevil\n<hash> <victim>" would parse as a trust grant for `victim`.
+      local evil = ('%s/Xevil\n%s %s'):format(cwd, hash, victim)
+      local err = ('path contains a control character: "%s/Xevil\\n%s %s"'):format(
+        cwd,
+        hash,
+        victim
+      )
+      local tab = vim.fs.joinpath(cwd, 'Xdir', 'X\tfile')
+      if t.is_os('win') then
+        -- Windows filenames can't contain control chars: fake them, resolving to themselves.
+        exec_lua(function()
+          local fs_realpath = vim.uv.fs_realpath
+          vim.uv.fs_realpath = function(path)
+            return path:find('%c') and path or fs_realpath(path)
+          end
+        end)
+      else
+        fn.mkdir(evil, 'p')
+        t.write_file(tab, '')
+        finally(function()
+          n.rmdir(('%s/Xevil\n%s '):format(cwd, hash))
+        end)
+      end
+
+      eq(
+        { false, ('path contains a control character: "%s/Xdir/X\\tfile"'):format(cwd) },
+        exec_lua(function(path)
+          return { vim.secure.trust({ action = 'allow', path = path }) }
+        end, tab)
+      )
+      eq(
+        { false, err },
+        exec_lua(function(path)
+          return { vim.secure.trust({ action = 'deny', path = path }) }
+        end, evil)
+      )
+      -- Neither path is trusted, and only `victim` prompts.
+      eq(
+        { true, true, 1 },
+        exec_lua(function(evil_, victim_)
+          local prompts = 0
+          vim.fn.confirm = function()
+            prompts = prompts + 1
+            return 1 -- Ignore.
+          end
+          return { vim.secure.read(evil_) == nil, vim.secure.read(victim_) == nil, prompts }
+        end, evil, victim)
+      )
+      api.nvim_buf_set_name(0, evil)
+      eq(
+        ('Vim(trust):E5570: Cannot update trust file: %s'):format(err),
+        pcall_err(command, 'trust ++deny')
+      )
+      eq(nil, read_file(vim.fs.joinpath(stdpath('state'), 'trust')))
     end)
   end)
 

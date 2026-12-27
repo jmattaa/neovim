@@ -38,6 +38,14 @@ error('Cannot require a meta file')
 --- @field filename? string
 --- @field lnum integer
 
+--- @class vim.fn.getloclist.what : vim.fn.getqflist.what
+--- @field filewinid? integer
+
+--- Same as `vim.fn.getqflist.ret`, plus `filewinid` (0 unless {nr} is a location list
+--- window). See |location-list-file-window|.
+--- @class vim.fn.getloclist.ret : vim.fn.getqflist.ret
+--- @field filewinid? integer
+
 --- @class vim.fn.getmarklist.ret.item
 --- @field mark string
 --- @field pos [integer, integer, integer, integer]
@@ -59,6 +67,53 @@ error('Cannot require a meta file')
 --- @field wincol integer
 --- @field line integer
 --- @field column integer
+--- @field coladd integer
+
+--- @class vim.fn.getqflist.what
+--- @field all? integer
+--- @field changedtick? integer
+--- @field context? integer
+--- @field efm? string
+--- @field id? integer
+--- @field idx? integer
+--- @field items? integer
+--- @field lines? string[]
+--- @field nr? integer|'$'
+--- @field qfbufnr? integer
+--- @field quickfixtextfunc? integer
+--- @field size? integer
+--- @field title? integer
+--- @field winid? integer
+
+--- Only properties requested in `what` are present. `all` requests every property;
+--- `lines` returns only `items`, ignoring other properties except `efm`.
+--- @class vim.fn.getqflist.ret
+--- @field changedtick? integer
+--- @field context? any
+--- @field id? integer
+--- @field idx? integer
+--- @field items? vim.fn.getqflist.ret.item[]
+--- @field nr? integer
+--- @field qfbufnr? integer
+--- @field quickfixtextfunc? string|function
+--- @field size? integer
+--- @field title? string
+--- @field winid? integer
+
+--- Returned entries fill in location and message fields omitted from setqflist() input.
+--- @class vim.fn.getqflist.ret.item : vim.quickfix.entry
+--- @field bufnr integer
+--- @field module string
+--- @field lnum integer
+--- @field end_lnum integer
+--- @field col integer
+--- @field end_col integer
+--- @field vcol integer
+--- @field nr integer
+--- @field pattern string
+--- @field text string
+--- @field type string
+--- @field valid 0|1
 
 --- @class vim.fn.getwininfo.ret.item
 --- @field botline integer
@@ -67,6 +122,7 @@ error('Cannot require a meta file')
 --- @field leftcol integer
 --- @field loclist integer
 --- @field quickfix integer
+--- @field status_height integer
 --- @field tabnr integer
 --- @field terminal integer
 --- @field textoff integer
@@ -120,7 +176,7 @@ error('Cannot require a meta file')
 --- @field type? string
 ---
 --- recognized error message
---- @field valid? boolean
+--- @field valid? boolean|integer
 ---
 --- custom data associated with the item, can be
 --- any type.
@@ -247,18 +303,15 @@ error('Cannot require a meta file')
 
 --- @class vim.fn.undotree.entry
 ---
---- Undo sequence number.  Same as what appears in
---- \|:undolist|.
---- @field seq integer
+--- Alternate entry.  This is again a List of undo
+--- blocks.  Each item may again have an "alt"
+--- item.
+--- @field alt? vim.fn.undotree.entry[]
 ---
---- Timestamp when the change happened.  Use
---- \|strftime()| to convert to something readable.
---- @field time integer
----
---- Only appears in the item that is the last one
---- that was added.  This marks the last change
---- and where further changes will be added.
---- @field newhead? integer
+--- RPC client channel, if "source" is "rpc" and there
+--- was only one client.  |nvim_get_chan_info()|
+--- Not stored in the undofile.
+--- @field chan? integer
 ---
 --- Only appears in the item that is the last one
 --- that was undone.  This marks the current
@@ -268,48 +321,63 @@ error('Cannot require a meta file')
 --- not appear anywhere.
 --- @field curhead? integer
 ---
+--- Only appears in the item that is the last one
+--- that was added.  This marks the last change
+--- and where further changes will be added.
+--- @field newhead? integer
+---
 --- Only appears on the last block before a file
 --- write.  The number is the write count.  The
 --- first write has number 1, the last one the
 --- "save_last" mentioned above.
 --- @field save? integer
 ---
---- Alternate entry.  This is again a List of undo
---- blocks.  Each item may again have an "alt"
---- item.
---- @field alt? vim.fn.undotree.entry[]
+--- Undo sequence number.  Same as what appears in
+--- \|:undolist|.
+--- @field seq integer
+---
+--- Cause of the change, if known:
+--- - "reload": Buffer was reloaded (|:checktime|,
+---   'autoread', ":edit!").
+--- - "rpc": Non-UI |RPC| clients made all changes of
+---   the block.
+--- @field source? 'reload'|'rpc'
+---
+--- Timestamp when the change happened.  Use
+--- \|strftime()| to convert to something readable.
+--- @field time integer
 
 --- @class vim.fn.undotree.ret
 ---
---- The highest undo sequence number used.
---- @field seq_last integer
+--- A list of dictionaries with information about
+--- undo blocks.
+--- @field entries vim.fn.undotree.entry[]
+---
+--- Number of the current position in the undo
+--- tree.
+--- @field save_cur integer
+---
+--- Number of the last file write.  Zero when no
+--- write yet.
+--- @field save_last integer
 ---
 --- The sequence number of the current position in
 --- the undo tree.  This differs from "seq_last"
 --- when some changes were undone.
 --- @field seq_cur integer
 ---
---- Time last used for |:earlier| and related
---- commands.  Use |strftime()| to convert to
---- something readable.
---- @field time_cur integer
----
---- Number of the last file write.  Zero when no
---- write yet.
---- @field save_last integer
----
---- Number of the current position in the undo
---- tree.
---- @field save_cur integer
+--- The highest undo sequence number used.
+--- @field seq_last integer
 ---
 --- Non-zero when the last undo block was synced.
 --- This happens when waiting from input from the
 --- user.  See |undo-blocks|.
 --- @field synced integer
 ---
---- A list of dictionaries with information about
---- undo blocks.
---- @field entries vim.fn.undotree.entry[]
+--- Time last used for |:earlier| and related
+--- commands.  Use |strftime()| to convert to
+--- something readable.
+--- @field time_cur integer
 
 --- @class vim.fn.winlayout.leaf
 --- @field [1] "leaf" Node type

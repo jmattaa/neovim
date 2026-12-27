@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local eq = t.eq
 local ok = t.ok
 local exec_lua = n.exec_lua
@@ -128,6 +129,37 @@ describe('vim.ui', function()
       )
     end)
 
+    it('escapes cmd.exe metacharacters #41337', function()
+      eq(
+        {
+          { 'cmd.exe', '/c', 'start', '', 'https://example.com/?q=^&^|^<^>^^^%^!' },
+          { 'cmd.exe', '/c', 'start', '', 'C:/a^&b.pdf' },
+          -- Not escaped: libuv quotes it.
+          { 'cmd.exe', '/c', 'start', '', 'C:/a b&c.pdf' },
+        },
+        exec_lua(function()
+          vim.fn.has = function(feat)
+            return feat == 'win32' and 1 or 0
+          end
+          local captured --- @type string[]
+          vim.system = function(cmd)
+            captured = cmd
+            return {
+              wait = function()
+                return { code = 0 }
+              end,
+            }
+          end
+          local cmds = {} --- @type string[][]
+          for _, path in ipairs({ 'https://example.com/?q=&|<>^%!', 'C:/a&b.pdf', 'C:/a b&c.pdf' }) do
+            vim.ui.open(path)
+            cmds[#cmds + 1] = captured
+          end
+          return cmds
+        end)
+      )
+    end)
+
     it('opt.cmd #29490', function()
       t.matches(
         'ENOENT: no such file or directory',
@@ -149,6 +181,49 @@ describe('vim.ui', function()
           return cmd:wait()
         end, { n.testprg('printargs-test'), 'arg1' })
       )
+
+      -- Expands a path containing ":".
+      eq(
+        ('arg1=%s/a:b;'):format(vim.fs.normalize('~')),
+        exec_lua(function(opener)
+          return vim.ui.open('~/a:b', { cmd = { opener } }):wait().stdout
+        end, n.testprg('printargs-test'))
+      )
+    end)
+
+    it('can reuse opt.cmd without accumulating paths', function()
+      eq(
+        'arg1=arg1;arg2=https://example.com/second;',
+        exec_lua(function(opener)
+          local opts = { cmd = { opener, 'arg1' } }
+          vim.ui.open('https://example.com/first', opts):wait()
+          return vim.ui.open('https://example.com/second', opts):wait().stdout
+        end, n.testprg('printargs-test'))
+      )
+    end)
+
+    it('gx finds treesitter URLs at the cursor', function()
+      local function urls(lang, line, col)
+        return exec_lua(function()
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, { line })
+          vim.treesitter.start(0, lang)
+          vim.treesitter.get_parser(0, lang):parse(true)
+          vim.api.nvim_win_set_cursor(0, { 1, col })
+          return vim.ui._get_urls()
+        end)
+      end
+
+      local md = '[a](https://a.b) [c](https://d.e) f'
+      eq({ 'https://a.b' }, urls('markdown', md, 1)) -- "a"
+      eq({ 'https://a.b' }, urls('markdown', md, 4)) -- start of the URL
+      eq({ 'https://d.e' }, urls('markdown', md, 18)) -- "c"
+      eq({ 'f' }, urls('markdown', md, 34)) -- no URL
+
+      local help = 'see https://a.b foo'
+      eq({ 'see' }, urls('vimdoc', help, 0))
+      eq({ 'https://a.b' }, urls('vimdoc', help, 4))
+      eq({ 'https://a.b' }, urls('vimdoc', help, 15)) -- right after the URL
+      eq({ 'foo' }, urls('vimdoc', help, 16))
     end)
 
     it('gx on a help tag opens URL', function()
@@ -171,7 +246,7 @@ describe('vim.ui', function()
       local param = url:match('%?tag=(.*)')
       local tagname =
         n.api.nvim_buf_get_text(0, tag[2], tag[3], tag[4].end_row, tag[4].end_col, {})[1]
-      eq(vim.uri_encode(tagname), param)
+      eq(vim.uri.encode(tagname), param)
 
       -- non-nvim tags are ignored
       local buf = n.api.nvim_create_buf(false, false)
@@ -180,7 +255,7 @@ describe('vim.ui', function()
       })
       n.api.nvim_set_option_value('filetype', 'help', { buf = buf, scope = 'local' })
       local tags = n.api.nvim_buf_get_extmarks(buf, link_ns, 0, -1, {})
-      eq(#tags, 0)
+      eq(0, #tags)
     end)
   end)
 end)

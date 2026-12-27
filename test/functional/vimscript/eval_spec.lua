@@ -13,6 +13,8 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each, setup, teardown, pending, finally =
+  t.describe, t.it, t.before_each, t.setup, t.teardown, t.pending, t.finally
 local mkdir = t.mkdir
 local pcall_err = t.pcall_err
 local clear = n.clear
@@ -93,7 +95,7 @@ describe('backtick expansion', function()
   end)
 
   it('with shell=fish', function()
-    t.skip(fn.executable('fish') == 0, 'missing "fish" command')
+    t.skip(fn.executable('fish') == 0, 'N/A: missing "fish" command')
 
     command('set shell=fish')
     command(':silent args `echo ***2`')

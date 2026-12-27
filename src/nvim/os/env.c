@@ -13,7 +13,6 @@
 #include "nvim/ascii_defs.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/charset.h"
-#include "nvim/cmdexpand.h"
 #include "nvim/cmdexpand_defs.h"
 #include "nvim/eval.h"
 #include "nvim/eval/fs.h"
@@ -22,6 +21,7 @@
 #include "nvim/log.h"
 #include "nvim/macros_defs.h"
 #include "nvim/map_defs.h"
+#include "nvim/mbyte.h"
 #include "nvim/memory.h"
 #include "nvim/message.h"
 #include "nvim/option_vars.h"
@@ -33,10 +33,6 @@
 #include "nvim/types_defs.h"
 #include "nvim/version.h"
 #include "nvim/vim_defs.h"
-
-#ifdef MSWIN
-# include "nvim/mbyte.h"
-#endif
 
 #ifdef BACKSLASH_IN_FILENAME
 # include "nvim/fileio.h"
@@ -50,10 +46,6 @@
 # include <crt_externs.h>
 #endif
 
-#ifdef HAVE_SYS_UTSNAME_H
-# include <sys/utsname.h>
-#endif
-
 #include "auto/pathdef.h"
 
 #include "os/env.c.generated.h"
@@ -61,6 +53,44 @@
 void env_init(void)
 {
   nvim_testing = os_env_exists("NVIM_TEST", false);
+}
+
+/// Checks that `name` can be an env var name: not empty, and (Windows) valid UTF-8, which libuv
+/// needs to convert it to UTF-16.
+static bool env_name_valid(const char *name)
+{
+#ifdef MSWIN
+  return name[0] != NUL && utf_valid_string(name, NULL);
+#else
+  return name[0] != NUL;
+#endif
+}
+
+/// Gets the length (bytes) of the env var name at `p`.
+///
+/// Valid characters: ASCII letters/digits/"_", Unicode letters/marks/numbers. Same on all platforms
+/// (not controlled by 'isident').
+///
+/// Example: "aあ-b" => 4 bytes ("aあ").
+size_t env_name_len(const char *p)
+  FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT FUNC_ATTR_NONNULL_ALL
+{
+  const char *s = p;
+  while (true) {
+    if ((uint8_t)(*s) < 0x80) {
+      if (!ASCII_ISALNUM(*s) && *s != '_') {
+        break;
+      }
+      s++;
+      continue;
+    }
+    const int len = utf_ptr2len(s);
+    if (len == 1 || !utf_isalnum(utf_ptr2char(s))) {
+      break;  // Illegal byte, or not a letter/mark/number.
+    }
+    s += len;
+  }
+  return (size_t)(s - p);
 }
 
 /// Like getenv(), but returns NULL if the variable is empty.
@@ -71,7 +101,7 @@ char *os_getenv(const char *name)
   FUNC_ATTR_NONNULL_ALL
 {
   char *e = NULL;
-  if (name[0] == NUL) {
+  if (!env_name_valid(name)) {
     return NULL;
   }
   int r = 0;
@@ -95,6 +125,7 @@ char *os_getenv(const char *name)
     e = xmemdupz(buf, size);
   }
 end:
+  assert(r != UV_EINVAL);
   if (r != 0 && r != UV_ENOENT && r != UV_UNKNOWN) {
     ELOG("uv_os_getenv(%s) failed: %d %s", name, r, uv_err_name(r));
   }
@@ -110,7 +141,7 @@ end:
 char *os_getenv_buf(const char *const name, char *const buf, const size_t bufsize)
   FUNC_ATTR_NONNULL_ALL
 {
-  if (name[0] == NUL) {
+  if (!env_name_valid(name)) {
     return NULL;
   }
 
@@ -124,6 +155,7 @@ char *os_getenv_buf(const char *const name, char *const buf, const size_t bufsiz
     }
     xfree(e);
   }
+  assert(r != UV_EINVAL);
 
   if (r != 0 || size == 0 || buf[0] == NUL) {
     if (r != 0 && r != UV_ENOENT && r != UV_UNKNOWN) {
@@ -155,7 +187,7 @@ char *os_getenv_noalloc(const char *name)
 bool os_env_exists(const char *name, bool nonempty)
   FUNC_ATTR_NONNULL_ALL
 {
-  if (name[0] == NUL) {
+  if (!env_name_valid(name)) {
     return false;
   }
   // Use a tiny buffer because we don't care about the value: if uv_os_getenv()
@@ -176,7 +208,7 @@ bool os_env_exists(const char *name, bool nonempty)
 int os_setenv(const char *name, const char *value, int overwrite)
   FUNC_ATTR_NONNULL_ALL
 {
-  if (name[0] == NUL) {
+  if (!env_name_valid(name)) {
     return -1;
   }
 #ifdef MSWIN
@@ -213,7 +245,7 @@ int os_setenv(const char *name, const char *value, int overwrite)
 int os_unsetenv(const char *name)
   FUNC_ATTR_NONNULL_ALL
 {
-  if (name[0] == NUL) {
+  if (!env_name_valid(name)) {
     return -1;
   }
   int r = uv_os_unsetenv(name);
@@ -327,43 +359,21 @@ void os_hint_priority(void)
 #endif
 }
 
-/// Gets the hostname of the current machine.
+/// Gets the hostname of the current machine, or empty string on failure.
 ///
-/// @param hostname   Buffer to store the hostname.
-/// @param size       Size of `hostname`.
+/// @param[out] hostname  Buffer to store the hostname. Truncated if too small.
+/// @param size           Size of `hostname`.
 void os_get_hostname(char *hostname, size_t size)
 {
-#ifdef HAVE_SYS_UTSNAME_H
-  struct utsname vutsname;
-
-  if (uname(&vutsname) < 0) {
+  char buf[UV_MAXHOSTNAMESIZE];  // uv_os_gethostname() fails if the buffer is too small.
+  size_t len = sizeof(buf);
+  int err = uv_os_gethostname(buf, &len);
+  if (err != 0) {
+    ELOG("uv_os_gethostname failed: %s", uv_strerror(err));
     *hostname = NUL;
-  } else {
-    xstrlcpy(hostname, vutsname.nodename, size);
-  }
-#elif defined(MSWIN)
-  wchar_t host_utf16[MAX_COMPUTERNAME_LENGTH + 1];
-  DWORD host_wsize = sizeof(host_utf16) / sizeof(host_utf16[0]);
-  if (GetComputerNameW(host_utf16, &host_wsize) == 0) {
-    *hostname = NUL;
-    DWORD err = GetLastError();
-    semsg("GetComputerNameW failed: %d", err);
     return;
   }
-  host_utf16[host_wsize] = NUL;
-
-  char *host_utf8;
-  int conversion_result = utf16_to_utf8(host_utf16, -1, &host_utf8);
-  if (conversion_result != 0) {
-    semsg("utf16_to_utf8 failed: %d", conversion_result);
-    return;
-  }
-  xstrlcpy(hostname, host_utf8, size);
-  xfree(host_utf8);
-#else
-  emsg("os_get_hostname failed: missing uname()");
-  *hostname = NUL;
-#endif
+  xstrlcpy(hostname, buf, size);
 }
 
 /// The "real" home directory as determined by `init_homedir`.
@@ -412,7 +422,7 @@ void init_homedir(void)
     char *homedrive = os_getenv("HOMEDRIVE");
     char *homepath = os_getenv("HOMEPATH");
     if (homepath == NULL) {
-      homepath = xstrdup("\\");
+      homepath = xstrdup(PATHSEPSTR);
     }
     if (homedrive != NULL
         && strlen(homedrive) + strlen(homepath) < MAXPATHL) {
@@ -473,7 +483,7 @@ void init_homedir(void)
   }
 #endif
   if (var != NULL) {
-    homedir = xstrdup(var);
+    homedir = TO_SLASH_SAVE(var);
   }
   xfree(tofree);
 }
@@ -595,7 +605,7 @@ size_t expand_env_esc(const char *restrict srcp, char *restrict dst, int dstlen,
 
 #ifdef UNIX
         // Unix has ${var-name} type environment vars
-        if (*tail == '{' && !vim_isIDc('{')) {
+        if (*tail == '{') {
           tail++;               // ignore '{'
           while (c-- > 0 && *tail != NUL && *tail != '}') {
             *var++ = *tail++;
@@ -603,9 +613,10 @@ size_t expand_env_esc(const char *restrict srcp, char *restrict dst, int dstlen,
         } else
 #endif
         {
-          while (c-- > 0 && *tail != NUL && vim_isIDc((uint8_t)(*tail))) {
-            *var++ = *tail++;
-          }
+          const size_t len = MIN(env_name_len(tail), (size_t)MAX(c, 0));
+          memcpy(var, tail, len);
+          var += len;
+          tail += len;
         }
 
 #ifdef UNIX
@@ -619,6 +630,10 @@ size_t expand_env_esc(const char *restrict srcp, char *restrict dst, int dstlen,
 #endif
         *var = NUL;
         var = vim_getenv(dst);
+        // Backslashes in `srcp` might just be used for escaping. Expanded env
+        // vars represent paths, so their backslashes can be safely normalized.
+        // Autocmd file patterns require this normalization.
+        TO_SLASH(var);
         mustfree = true;
 #ifdef UNIX
       }
@@ -641,20 +656,9 @@ size_t expand_env_esc(const char *restrict srcp, char *restrict dst, int dstlen,
           *var++ = *tail++;
         }
         *var = NUL;
-        // Get the user directory. If this fails the shell is used to expand
-        // ~user, which is slower and may fail on old versions of /bin/sh.
         var = (*dst == NUL) ? NULL
                             : os_get_userdir(dst + 1);
         mustfree = true;
-        if (var == NULL) {
-          expand_T xpc;
-
-          ExpandInit(&xpc);
-          xpc.xp_context = EXPAND_FILES;
-          var = ExpandOne(&xpc, dst, NULL,
-                          WILD_ADD_SLASH|WILD_SILENT, WILD_EXPAND_FREE);
-          mustfree = true;
-        }
 #else
         // cannot expand user's home directory, so don't try
         var = NULL;
@@ -772,7 +776,7 @@ static char *remove_tail(char *path, char *pend, char *dirname)
   char *new_tail = pend - len - 1;
 
   if (new_tail >= path
-      && path_fnamencmp(new_tail, dirname, len) == 0
+      && path_cmp(p_fic, new_tail, dirname, len) == 0
       && (new_tail == path || after_pathsep(path, new_tail))) {
     return new_tail;
   }
@@ -1042,7 +1046,7 @@ size_t home_replace(const buf_T *const buf, const char *src, char *const dst, si
     size_t usedlen = 0;
     size_t flen = strlen(homedir_env_mod);
     char *fbuf = NULL;
-    modify_fname(":p", false, &usedlen, &homedir_env_mod, &fbuf, &flen);
+    modify_fname(":p", false, &usedlen, &homedir_env_mod, &fbuf, &flen, false);
     flen = strlen(homedir_env_mod);
     assert(homedir_env_mod != homedir_env);
     if (vim_ispathsep(homedir_env_mod[flen - 1])) {
@@ -1071,7 +1075,7 @@ size_t home_replace(const buf_T *const buf, const char *src, char *const dst, si
     size_t len = dirlen;
     while (true) {
       if (len
-          && path_fnamencmp(src, p, len) == 0
+          && path_cmp(p_fic, src, p, len) == 0
           && (vim_ispathsep(src[len])
               || (!one && (src[len] == ',' || src[len] == ' '))
               || src[len] == NUL)) {
@@ -1147,7 +1151,7 @@ char *get_env_name(expand_T *xp, int idx)
   return NULL;
 }
 
-/// Appends the head of `fname` to $PATH and sets it in the environment.
+/// Appends the head of `fname` to $PATH (if not already there) and sets it in the environment.
 ///
 /// @param fname  Full path whose parent directory will be appended to $PATH.
 ///
@@ -1173,8 +1177,29 @@ bool os_setenv_append_path(const char *fname)
   char *path = os_getenv("PATH");
   const size_t pathlen = path ? strlen(path) : 0;
   const size_t newlen = pathlen + dirlen + 2;
+
+  // Already in $PATH? E.g. inherited from TUI client, or from the Nvim that ran `:restart`. #22572
+#ifdef CASE_INSENSITIVE_FILENAME
+  const bool ic = true;  // Can't check 'fileignorecase', options are not initialized yet.
+#else
+  const bool ic = false;
+#endif
+  bool found = false;
+  for (const void *iter = NULL; path != NULL && !found;) {
+    const char *dir;
+    size_t dir_len;
+    iter = vim_env_iter(ENV_SEPCHAR, path, iter, &dir, &dir_len);
+    if (dir_len < sizeof(NameBuff)) {
+      xmemcpyz(NameBuff, dir, dir_len);
+      found = path_cmp(ic, NameBuff, os_buf, MAXPATHL) == 0;
+    }
+    if (iter == NULL) {
+      break;
+    }
+  }
+
   bool retval = false;
-  if (newlen < MAX_ENVPATHLEN) {
+  if (!found && newlen < MAX_ENVPATHLEN) {
     char *temp = xmalloc(newlen);
     if (pathlen == 0) {
       temp[0] = NUL;

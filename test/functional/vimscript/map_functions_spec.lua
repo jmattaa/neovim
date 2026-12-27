@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local eq = t.eq
 local eval = n.eval
@@ -26,7 +27,7 @@ describe('maparg()', function()
     rhs = 'bar',
     expr = 0,
     replace_keycodes = 0,
-    sid = 0,
+    sid = -9, -- API client
     scriptversion = 1,
     buffer = 0,
     nowait = 0,
@@ -165,7 +166,7 @@ describe('maparg()', function()
         noremap = 1,
         nowait = 0,
         script = 0,
-        sid = 0,
+        sid = -9, -- API client
         scriptversion = 1,
         silent = 0,
         lnum = 0,

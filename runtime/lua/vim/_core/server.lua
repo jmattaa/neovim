@@ -1,6 +1,64 @@
--- For "--listen" and related functionality.
+-- For "--listen", ":restart", and related remote/server functionality.
+
+local time = require('vim._core.time')
+local util = require('vim._core.util')
 
 local M = {}
+
+--- Queries Nvim `servers` for their PID and |v:useractive|, concurrently. Omits servers that don't
+--- respond within `timeout` ms or before CTRL-C.
+--- @param servers string[]
+--- @param timeout integer
+--- @return table<string, { pid: integer, active: integer }>
+local function probe(servers, timeout)
+  -- msgpack-rpc request: [type, msgid, method, params].
+  local req = vim.mpack.encode({ 0, 0, 'nvim_eval', { '[getpid(), v:useractive]' } })
+  local answers = {} ---@type table<string, { pid: integer, active: integer }>
+  local pipes = {} ---@type uv.uv_pipe_t[]
+  local pending = #servers
+
+  -- Async, unlike vim.rpcrequest(): sends all requests here, `vim.wait()` below collects answers.
+  -- TODO: Simplify by using sockconnect(), after vim.rpcrequest() gains async. #8658
+  for _, sock in ipairs(servers) do
+    local pipe = assert(vim.uv.new_pipe())
+    table.insert(pipes, pipe)
+    local function finish()
+      if not pipe:is_closing() then
+        pipe:close()
+        pending = pending - 1
+      end
+    end
+    pipe:connect(sock, function(connect_err)
+      if connect_err then
+        return finish()
+      end
+      local out = ''
+      pipe:read_start(function(read_err, data)
+        out = out .. (data or '')
+        -- Response: [type, msgid, error, result]. Fails to decode until complete.
+        local ok, msg = pcall(vim.mpack.decode, out)
+        if ok and type(msg) == 'table' and msg[3] == vim.NIL and type(msg[4]) == 'table' then
+          answers[sock] = { pid = msg[4][1], active = msg[4][2] }
+        end
+        if ok or read_err or not data then
+          finish()
+        end
+      end)
+      pipe:write(req)
+    end)
+  end
+
+  -- Fast events only (no reentrancy), like vim.rpcrequest().
+  vim.wait(timeout, function()
+    return pending == 0
+  end, nil, true)
+  for _, pipe in ipairs(pipes) do
+    if not pipe:is_closing() then
+      pipe:close()
+    end
+  end
+  return answers
+end
 
 --- Called by builtin serverlist(). Returns the combined server list (own + peers).
 ---
@@ -35,7 +93,7 @@ function M.serverlist(opts, addrs)
   if want_info then
     local self_pid = vim.fn.getpid()
     local self_active = vim.v.useractive
-    peers = vim.tbl_map(function(addr) ---@param addr vim.ServerInfo
+    peers = vim.tbl_map(function(addr)
       return {
         addr = addr,
         pid = self_pid,
@@ -48,47 +106,104 @@ function M.serverlist(opts, addrs)
   end
 
   -- Discover peer servers in stdpath("run").
+  --
   -- TODO: track TCP servers, somehow.
   -- TODO: support Windows named pipes.
-  local root = vim.fs.normalize(vim.fn.stdpath('run') .. '/..')
-  local socket_paths = vim.fs.find(function(name, _)
-    return name:match('nvim.*')
-  end, { path = root, type = 'socket', limit = math.huge })
+  local run_dir = vim.fs.normalize(vim.fn.stdpath('run'))
+  local run_dev = (vim.uv.fs_stat(run_dir) or {}).dev -- Device id.
+  local root = vim.fs.dirname(run_dir)
+  if vim.fs.dirname(root) == root then -- Don't search "/", e.g. if run_dir="/tmp".
+    root = run_dir
+  end
+  local socket_paths = {} ---@type string[]
+  -- Do not search other filesystems/mount-points, they may very slow, e.g. gvfs (SFTP). #43164
+  local function same_fs(dir)
+    return (vim.uv.fs_lstat(vim.fs.joinpath(root, dir)) or {}).dev == run_dev
+  end
+  -- sanity: depth=4 "should be enough".
+  for name, type_ in vim.fs.dir(root, { depth = 4, skip = same_fs }) do
+    local sock = vim.fs.normalize(vim.fs.joinpath(root, name)) -- ".", "run/nvim.1.0" => "run/nvim.1.0"
+    if type_ == 'socket' and vim.fs.basename(name):match('nvim') and not seen[sock] then
+      table.insert(socket_paths, sock)
+    end
+  end
 
-  for _, socket in ipairs(socket_paths) do
-    if not seen[socket] then
-      local ok, chan = pcall(vim.fn.sockconnect, 'pipe', socket, { rpc = true })
-      if ok and chan and chan > 0 then
-        -- Check that the server is responding
-        -- TODO: do we need a timeout or error handling here?
-        local ok_rpc, peer_info = pcall(
-          vim.fn.rpcrequest,
-          chan,
-          'nvim_exec_lua',
-          [[return { pid = vim.fn.getpid(), active = vim.v.useractive, }]],
-          {}
-        )
-
-        if ok_rpc and type(peer_info) == 'table' then
-          ---@cast peer_info vim.ServerInfo
-          seen[socket] = true
-          if want_info then
-            table.insert(peers, {
-              addr = socket,
-              pid = peer_info.pid,
-              own = false,
-              active = peer_info.active,
-            })
-          else
-            table.insert(peers, socket)
-          end
-        end
-        pcall(vim.fn.chanclose, chan)
-      end
+  -- Only responding servers.
+  local answers = probe(socket_paths, 1000)
+  for _, sock in ipairs(socket_paths) do
+    local answer = answers[sock]
+    if answer and want_info then
+      table.insert(peers, { addr = sock, pid = answer.pid, own = false, active = answer.active })
+    elseif answer then
+      table.insert(peers, sock)
     end
   end
 
   return peers
+end
+
+--- Discovers `:connect` targets: peer servers and ssh:// hosts.
+--- @return string[] addrs  Connect targets.
+--- @return table<string,string> labels  Address => menu label.
+local function connect_targets()
+  ---@type vim.ServerInfo[]
+  local servers = vim.tbl_filter(function(s)
+    return not s.own
+  end, vim.fn.serverlist({ info = true }))
+  table.sort(servers, function(a, b) -- Most-recently-active first.
+    return a.active > b.active
+  end)
+  local width = 0
+  for _, s in ipairs(servers) do
+    width = math.max(width, #vim.fs.basename(s.addr))
+  end
+
+  local addrs = {} ---@type string[]
+  local labels = {} ---@type table<string, string> Address => menu item, e.g. "nvim.123.0  3 minutes ago".
+  for _, s in ipairs(servers) do
+    table.insert(addrs, s.addr)
+    local active = s.active == 0 and '?' or time.fmt_ago(s.active) -- 0: No user activity.
+    -- Detached remote-ssh session looks like: "nvim-ssh.<host>.<token>"
+    local host = vim.fs.basename(s.addr):match('^nvim%-ssh%.(.+)%.%x+$')
+    local note = host and (' (detached, ssh://%s)'):format(host) or ''
+    labels[s.addr] = ('%-' .. width .. 's  %s%s'):format(vim.fs.basename(s.addr), active, note)
+  end
+  for _, host in ipairs(require('vim.net._ssh').get_hosts()) do
+    local addr = ('ssh://%s'):format(host)
+    table.insert(addrs, addr)
+    labels[addr] = addr
+  end
+  return addrs, labels
+end
+
+--- Completion for `:connect`.
+--- @return string[]
+function M.complete_connect()
+  return (connect_targets())
+end
+
+--- Implements `:connect` (no args) menu.
+function M.select_connect()
+  local addrs, labels = connect_targets()
+  if #addrs == 0 then
+    vim.api.nvim_echo({ { 'No servers found' } }, false, {})
+    return
+  end
+  vim.ui.select(addrs, {
+    prompt = 'Connect to:',
+    format_item = function(addr)
+      return labels[addr]
+    end,
+  }, function(addr)
+    if not addr then
+      return
+    end
+    local ok, err = pcall(vim.cmd.connect, { addr, magic = { file = false } })
+    if not ok then
+      ---@cast err string
+      util.echo_err(util.cmd_errmsg(err))
+    end
+  end)
 end
 
 -- (Windows only) Canonical --listen address persisted across restarts.
@@ -152,6 +267,68 @@ function M.rebind_after_restart(canonical_addr, expected_uis)
       end)
     end)
   end)
+end
+
+-- Called by ex_restart(). Saves the current session and calls ex_restart() (again) with the
+-- updated arguments.
+--
+-- TODO: https://github.com/neovim/neovim/issues/34204
+--
+--- @param eap vim._core.ExCmdArgs
+--- @param extra { quit_cmd: string }
+function M.ex_session_restart(eap, extra)
+  local after_cmd = eap.args -- User-provided [command].
+  assert(not after_cmd:find(']==]'))
+
+  -- Use custom +cmd if given.
+  local quit_cmd = extra.quit_cmd == '' and 'qall' or extra.quit_cmd
+
+  -- Preserve v:this_session in the restarted Nvim.
+  local this_session = vim.v.this_session
+  assert(not this_session:find(']==]'))
+
+  -- Nvim temp "root dir": "/tmp/…/nvim.<user>/"
+  local tmproot = vim.fs.abspath(vim.fs.dirname(vim.fs.dirname(vim.fn.tempname())))
+  assert(not tmproot:find(']==]'))
+  local fd, session = vim.uv.fs_mkstemp(vim.fs.joinpath(tmproot, 'restart_session_XXXXXX'))
+  if not fd then
+    error('Failed to get temporary filename for restart session')
+  end
+  vim.uv.fs_close(fd)
+
+  -- Write session
+  local session_arg = vim.fn.fnameescape(session)
+  vim.cmd('%argdelete')
+  vim.cmd.mksession { session_arg, bang = true }
+
+  -- Lua commands to restore the session and remove the session file
+  local after_list = {}
+  table.insert(after_list, ('vim.cmd("source %s")'):format(session_arg))
+  table.insert(after_list, ('pcall(vim.fs.rm, [==[%s]==])'):format(session))
+  table.insert(after_list, ('vim.v.this_session = [==[%s]==]'):format(this_session))
+  if after_cmd ~= '' then
+    table.insert(after_list, ('vim.cmd([==[%s]==])'):format(after_cmd))
+  end
+  local after = 'lua ' .. table.concat(after_list, ';')
+
+  -- Restart Neovim and run our Lua commands
+  local success, msg = pcall(function()
+    -- "+:::" dummy prefix tells the C handler that this is actually a non-bang restart.
+    -- Then v:startreason (if any) can be preserved.
+    vim.cmd.restart { '+:::', quit_cmd, after, bang = true }
+  end)
+
+  if not success then
+    --- @cast msg string
+    vim.fs.rm(session, { force = true })
+
+    -- Trim error message to be equivalent to `:restart!`
+    if msg:find('Vim:') then
+      util.echo_err(util.cmd_errmsg(msg))
+    else
+      error(msg)
+    end
+  end
 end
 
 return M

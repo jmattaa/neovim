@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local command = n.command
 local api = n.api
@@ -39,5 +40,31 @@ describe('matchparen', function()
       }                   |
       {1:-- INSERT --}        |
     ]])
+  end)
+
+  it('matches treesitter pairs in another window', function()
+    api.nvim_buf_set_lines(0, 0, -1, false, { 'print(")(abc)")', '-- (comment)' })
+    n.exec_lua(function()
+      vim.treesitter.start(0, 'lua')
+    end)
+    local win = api.nvim_get_current_win()
+    command('new')
+    for _, case in ipairs({
+      { { 1, 5 }, { { 1, 6, 1 }, { 1, 15, 1 } } },
+      { { 1, 8 }, { { 1, 9, 1 }, { 1, 13, 1 } } },
+      { { 1, 12 }, { { 1, 13, 1 }, { 1, 9, 1 } } },
+      { { 2, 3 }, { { 2, 4, 1 }, { 2, 12, 1 } } },
+      { { 2, 11 }, { { 2, 12, 1 }, { 2, 4, 1 } } },
+    }) do
+      api.nvim_win_set_cursor(win, case[1])
+      eq(
+        case[2],
+        n.exec_lua(function(target_win)
+          require('nvim.matchparen').highlight_matching_pair(target_win)
+          local match = vim.fn.getmatches(target_win)[1]
+          return { match.pos1, match.pos2 }
+        end, win)
+      )
+    end
   end)
 end)

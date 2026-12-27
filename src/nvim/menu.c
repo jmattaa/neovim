@@ -21,11 +21,11 @@
 #include "nvim/ex_docmd.h"
 #include "nvim/garray.h"
 #include "nvim/garray_defs.h"
-#include "nvim/getchar.h"
-#include "nvim/getchar_defs.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/highlight_defs.h"
+#include "nvim/input.h"
+#include "nvim/input_defs.h"
 #include "nvim/keycodes.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mbyte.h"
@@ -37,6 +37,8 @@
 #include "nvim/option_vars.h"
 #include "nvim/popupmenu.h"
 #include "nvim/pos_defs.h"
+#include "nvim/runtime.h"
+#include "nvim/runtime_defs.h"
 #include "nvim/state.h"
 #include "nvim/state_defs.h"
 #include "nvim/strings.h"
@@ -701,10 +703,10 @@ static dict_T *menu_get_recursive(const vimmenu_T *menu, int modes)
         tv_dict_add_nr(impl, S_LEN("enabled"),
                        (menu->enabled & (1 << bit)) ? 1 : 0);
         tv_dict_add_nr(impl, S_LEN("noremap"),
-                       (menu->noremap[bit] & REMAP_NONE) ? 1 : 0);
+                       (menu->noremap[bit] == REMAP_NONE) ? 1 : 0);
         tv_dict_add_nr(impl, S_LEN("sid"),
-                       (menu->noremap[bit] & REMAP_SCRIPT) ? 1 : 0);
-        tv_dict_add_dict(commands, menu_mode_chars[bit], 1, impl);
+                       (menu->noremap[bit] == REMAP_SCRIPT) ? 1 : 0);
+        tv_dict_add_dict(commands, menu_mode_chars[bit], strlen(menu_mode_chars[bit]), impl);
       }
     }
   } else {
@@ -1397,8 +1399,8 @@ static int get_menu_mode(void)
   if (State & MODE_TERMINAL) {
     return MENU_INDEX_TERMINAL;
   }
-  if (VIsual_active) {
-    if (VIsual_select) {
+  if (Visual.active) {
+    if (Visual.select) {
       return MENU_INDEX_SELECT;
     }
     return MENU_INDEX_VISUAL;
@@ -1469,6 +1471,9 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
   FUNC_ATTR_NONNULL_ARG(2)
 {
   int idx = mode_idx;
+  // Selected by the user or a bare non-UI RPC request, not by a script (also from `nvim_exec2()`).
+  const bool by_user = current_sctx.sc_sid == 0
+                       || (current_sctx.sc_sid == SID_API_CLIENT && SOURCING_TYPE == ETYPE_TOP);
 
   if (idx < 0) {
     if (State & MODE_TERMINAL) {
@@ -1480,7 +1485,7 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
       // don't need to do any guesswork to figure out what the selection
       // is. Just execute the visual binding for the menu.
       idx = MENU_INDEX_VISUAL;
-    } else if (((State & MODE_INSERT) || restart_edit) && current_sctx.sc_sid == 0) {
+    } else if (((State & MODE_INSERT) || restart_edit) && by_user) {
       // Use the Insert mode entry when returning to Insert mode.
       idx = MENU_INDEX_INSERT;
     } else if (eap != NULL && eap->addr_count) {
@@ -1495,13 +1500,13 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
       if ((curbuf->b_visual.vi_start.lnum == eap->line1)
           && (curbuf->b_visual.vi_end.lnum) == eap->line2) {
         // Set it up for visual mode - equivalent to gv.
-        VIsual_mode = curbuf->b_visual.vi_mode;
+        Visual.mode = curbuf->b_visual.vi_mode;
         tpos = curbuf->b_visual.vi_end;
         curwin->w_cursor = curbuf->b_visual.vi_start;
         curwin->w_curswant = curbuf->b_visual.vi_curswant;
       } else {
         // Set it up for line-wise visual mode
-        VIsual_mode = 'V';
+        Visual.mode = 'V';
         curwin->w_cursor.lnum = eap->line1;
         curwin->w_cursor.col = 1;
         tpos.lnum = eap->line2;
@@ -1510,10 +1515,10 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
       }
 
       // Activate visual mode
-      VIsual_active = true;
-      VIsual_reselect = true;
+      Visual.active = true;
+      Visual.reselect = true;
       check_cursor(curwin);
-      VIsual = curwin->w_cursor;
+      Visual.start = curwin->w_cursor;
       curwin->w_cursor = tpos;
 
       check_cursor(curwin);
@@ -1534,14 +1539,12 @@ void execute_menu(const exarg_T *eap, vimmenu_T *menu, int mode_idx)
     // When executing a script or function execute the commands right now.
     // Also for the window toolbar
     // Otherwise put them in the typeahead buffer.
-    if (eap == NULL || current_sctx.sc_sid != 0) {
+    if (eap == NULL || !by_user) {
       save_state_T save_state;
 
       ex_normal_busy++;
-      if (save_current_state(&save_state)) {
-        exec_normal_cmd(menu->strings[idx], menu->noremap[idx],
-                        menu->silent[idx]);
-      }
+      save_current_state(&save_state);
+      exec_normal_cmd(menu->strings[idx], menu->noremap[idx], menu->silent[idx]);
       restore_current_state(&save_state);
       ex_normal_busy--;
     } else {
@@ -1784,7 +1787,7 @@ static char *menutrans_lookup(char *name, int len)
   menutrans_T *tp = (menutrans_T *)menutrans_ga.ga_data;
 
   for (int i = 0; i < menutrans_ga.ga_len; i++) {
-    if (STRNICMP(name, tp[i].from, len) == 0 && tp[i].from[len] == NUL) {
+    if (STRNICMP(name, tp[i].from, (size_t)len) == 0 && tp[i].from[len] == NUL) {
       return tp[i].to;
     }
   }

@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local clear = n.clear
 local dedent = t.dedent
 local eq = t.eq
@@ -451,6 +452,26 @@ void ui_refresh(void)
     eq({}, result)
   end)
 
+  it('supports builtin predicate has-parent?', function()
+    insert([[
+      int x = 123;
+      enum C { y = 124 };]])
+
+    local result = exec_lua(
+      get_query_result,
+      [[((number_literal) @literal (#has-parent? @literal "init_declarator"))]]
+    )
+    eq({ { 'literal', 'number_literal', { 0, 8, 0, 11 }, '123' } }, result)
+
+    -- The root node has no parent: the predicate does not match, rather than
+    -- erroring on the nil parent.
+    result = exec_lua(
+      get_query_result,
+      [[((translation_unit) @root (#has-parent? @root "translation_unit"))]]
+    )
+    eq({}, result)
+  end)
+
   it('allows loading query with escaped quotes and capture them `#{lua,vim}-match`?', function()
     insert('char* astring = "Hello World!";')
 
@@ -714,6 +735,35 @@ void ui_refresh(void)
     eq({ { 1, 4, 1, 7 }, { 1, 13, 1, 16 } }, ret)
   end)
 
+  it('iter_matches supports columns', function()
+    local function test(opts)
+      local txt = 'int aaa = 1;\nint bbb = 2, ccc = 3;\nint ddd = 4, eee = 5;'
+      local query = vim.treesitter.query.parse(
+        'c',
+        '(init_declarator (identifier) @name (number_literal) @value)'
+      )
+      local root = vim.treesitter.get_string_parser(txt, 'c'):parse()[1]:root()
+
+      local ret = {}
+      for _, match in query:iter_matches(root, txt, 1, 2, opts) do
+        local texts = {}
+        for id, nodes in ipairs(match) do
+          texts[id] = vim.treesitter.get_node_text(nodes[1], txt)
+        end
+        table.insert(ret, table.concat(texts, '='))
+      end
+      return ret
+    end
+
+    eq({ 'bbb=2', 'ccc=3' }, exec_lua(test))
+    eq({ 'bbb=2', 'ccc=3' }, exec_lua(test, {}))
+    eq({ 'ccc=3' }, exec_lua(test, { start_col = 13 }))
+    -- Matches are complete even if some of their nodes are outside of the range.
+    eq({ 'bbb=2', 'ccc=3' }, exec_lua(test, { start_col = 9 }))
+    eq({ 'bbb=2', 'ccc=3', 'ddd=4' }, exec_lua(test, { end_col = 7 }))
+    eq({ 'ccc=3', 'ddd=4' }, exec_lua(test, { start_col = 13, end_col = 7 }))
+  end)
+
   it('fails to load queries', function()
     local function test(exp, cquery)
       eq(exp, pcall_err(exec_lua, "vim.treesitter.query.parse('c', ...)", cquery))
@@ -862,9 +912,9 @@ void ui_refresh(void)
         local query0 = vim.treesitter.query.parse('c', query)
         local match_preds = query0._match_predicates
         local called = 0
-        function query0:_match_predicates(...)
+        function query0._match_predicates(...)
           called = called + 1
-          return match_preds(self, ...)
+          return match_preds(...)
         end
         local parser = vim.treesitter.get_parser(0, 'c')
         local root = parser:parse()[1]:root()
@@ -876,6 +926,31 @@ void ui_refresh(void)
       end)
 
       eq({ 2, { 1, 1, 2, 2 } }, result)
+    end)
+
+    it('passes captures to an overridden set! in patterns with only set!', function()
+      insert([[
+        int x;
+      ]])
+
+      local result = exec_lua(function()
+        local query = vim.treesitter.query.parse('c', '((identifier) @id (#set! key "value"))')
+        local root = vim.treesitter.get_parser(0, 'c'):parse()[1]:root()
+        local res = {} --- @type string[]
+        for _, _, metadata in query:iter_captures(root, 0) do
+          res[#res + 1] = metadata.key
+        end
+
+        vim.treesitter.query.add_directive('set!', function(match, _, source, pred, metadata)
+          metadata[pred[2]] = vim.treesitter.get_node_text(match[1][1], source)
+        end, { force = true })
+        for _, _, metadata in query:iter_captures(root, 0) do
+          res[#res + 1] = metadata.key
+        end
+        return res
+      end)
+
+      eq({ 'value', 'x' }, result)
     end)
   end)
 

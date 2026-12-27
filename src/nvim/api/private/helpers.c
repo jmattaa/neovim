@@ -13,6 +13,7 @@
 #include "nvim/api/private/defs.h"
 #include "nvim/api/private/helpers.h"
 #include "nvim/api/private/validate.h"
+#include "nvim/api/ui.h"
 #include "nvim/ascii_defs.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/eval/typval.h"
@@ -137,6 +138,7 @@ void try_leave(const TryState *const tstate, Error *const err)
 /// @param key The key
 /// @param[out] err Details of an error that may have occurred
 Object dict_get_value(dict_T *dict, String key, Arena *arena, Error *err)
+  FUNC_ATTR_NONNULL_ALL
 {
   dictitem_T *const di = tv_dict_find(dict, key.data, (ptrdiff_t)key.size);
 
@@ -411,6 +413,9 @@ String ga_take_string(garray_T *ga)
 /// - Lines break at \n (NL/LF/line-feed).
 /// - NUL bytes are replaced with NL.
 /// - If the last byte is a linebreak an extra empty list item is added.
+/// - Empty input gives an empty array.
+///
+/// @see api_object_to_lines()
 ///
 /// @param input  Binary string
 /// @param crlf  Also break lines at CR and CRLF.
@@ -439,7 +444,7 @@ Array string_to_array(const String input, bool crlf, Arena *arena)
     // If line ends at end-of-buffer, add empty final item.
     // This is "readfile()-style", see also ":help channel-lines".
     if (i + 1 == input.size && (*end == NL || (crlf && *end == CAR))) {
-      kvi_push(ret, STRING_OBJ(STRING_INIT));
+      kvi_push(ret, STRING_OBJ(CBUF_TO_ARENA_STR(arena, "", 0)));
     }
   }
 
@@ -540,6 +545,7 @@ Array arena_take_arraybuilder(Arena *arena, ArrayBuilder *arr)
 void api_free_object(Object value)
 {
   switch (value.type) {
+  case kObjectTypeUnset:
   case kObjectTypeNil:
   case kObjectTypeBoolean:
   case kObjectTypeInteger:
@@ -613,6 +619,7 @@ Object api_metadata(void)
       abort();
     }
     mem_for_metadata = arena_finish(&arena);
+    (void)mem_for_metadata;
   }
 
   return metadata;
@@ -659,6 +666,7 @@ Dict copy_dict(Dict dict, Arena *arena)
 Object copy_object(Object obj, Arena *arena)
 {
   switch (obj.type) {
+  case kObjectTypeUnset:
   case kObjectTypeBuffer:
   case kObjectTypeTabpage:
   case kObjectTypeWindow:
@@ -723,6 +731,53 @@ bool api_object_to_bool(Object obj, const char *what, bool nil_value, Error *err
   }
 }
 
+/// Gets the lines of a `Union(String, ArrayOf(String))` param. Splits multiline String at NL; the
+/// items point into the String (not copied).
+///
+/// @see string_to_array()
+///
+/// @param what         Name used in error messages.
+/// @param disallow_nl  Raise an error if an Array item contains NL.
+/// @param binary       NL separates lines (|api-lines| binary mode): "a\n" => ["a", ""]. Else NL
+///                     ends a line, so a final NL is optional: "a\n", "a" => ["a"]. Either way "" => [].
+/// @param[out] lines   Returns the lines.
+/// @return false (and sets `err`) if `obj` is not String or Array of Strings.
+bool api_object_to_lines(Object obj, char *what, bool disallow_nl, bool binary, Array *lines,
+                         Arena *arena, Error *err)
+{
+  if (obj.type != kObjectTypeString) {
+    VALIDATE_EXP(obj.type == kObjectTypeArray, what, "String or Array", api_typename(obj.type), {
+      return false;
+    });
+    *lines = obj.data.array;
+    return check_string_array(*lines, what, disallow_nl, err);
+  }
+
+  String str = obj.data.string;
+  if (str.size == 0) {
+    *lines = (Array)ARRAY_DICT_INIT;
+    return true;
+  } else if (!binary && str.data[str.size - 1] == NL) {
+    str.size--;
+  }
+  char *p = str.data;
+  char *end = p + str.size;
+  // Count lines first to allocate the array once (memchr is cheap, a growable array is not).
+  size_t count = 1;
+  for (char *c = p; (c = memchr(c, NL, (size_t)(end - c))) != NULL; c++) {
+    count++;
+  }
+  *lines = arena_array(arena, count);
+  while (true) {
+    char *line_end = xmemscan(p, NL, (size_t)(end - p));
+    ADD_C(*lines, STRING_OBJ(((String){ .data = p, .size = (size_t)(line_end - p) })));
+    if (line_end == end) {
+      return true;
+    }
+    p = line_end + 1;
+  }
+}
+
 int object_to_hl_id(Object obj, const char *what, Error *err)
 {
   if (obj.type == kObjectTypeString) {
@@ -740,6 +795,8 @@ int object_to_hl_id(Object obj, const char *what, Error *err)
 char *api_typename(ObjectType t)
 {
   switch (t) {
+  case kObjectTypeUnset:
+    return "unset";
   case kObjectTypeNil:
     return "nil";
   case kObjectTypeBoolean:
@@ -800,7 +857,7 @@ bool api_dict_to_keydict(void *retval, FieldHashfn hashy, Dict dict, Error *err)
 {
   for (size_t i = 0; i < dict.size; i++) {
     String k = dict.items[i].key;
-    KeySetLink *field = hashy(k.data, k.size);
+    const KeySetLink *field = hashy(k.data, k.size);
     if (!field) {
       api_set_error(err, kErrorTypeValidation, "Invalid key: '%.*s'", (int)k.size, k.data);
       return false;
@@ -1056,14 +1113,20 @@ sctx_T api_set_sctx(uint64_t channel_id)
   if (channel_id != VIML_INTERNAL_CALL) {
     current_sctx.sc_lnum = 0;
     if (channel_id == LUA_INTERNAL_CALL) {
-      // When the current script is a Lua script, don't override sc_sid.
-      if (!script_is_lua(current_sctx.sc_sid)) {
+      // When the current script is Lua or an API client, don't override sc_sid.
+      if (!script_is_lua(current_sctx.sc_sid) && current_sctx.sc_sid != SID_API_CLIENT) {
         current_sctx.sc_sid = SID_LUA;
       }
-    } else {
+    } else if (!remote_ui_attached(channel_id)) {  // UI is "the user", not a "client".
       current_sctx.sc_sid = SID_API_CLIENT;
       current_sctx.sc_chan = channel_id;
     }
   }
   return old_current_sctx;
+}
+
+/// Gets the channel of the non-UI RPC client whose code is running, or 0.
+uint64_t api_client_chan(void)
+{
+  return current_sctx.sc_sid == SID_API_CLIENT ? current_sctx.sc_chan : 0;
 }

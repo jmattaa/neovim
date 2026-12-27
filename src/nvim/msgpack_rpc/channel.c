@@ -33,6 +33,10 @@
 #include "nvim/ui.h"
 #include "nvim/ui_client.h"
 
+#ifdef MSWIN
+# include "nvim/os/os_win_console.h"
+#endif
+
 #include "msgpack_rpc/channel.c.generated.h"
 
 #ifdef NVIM_LOG_DEBUG
@@ -135,10 +139,11 @@ bool rpc_send_event(uint64_t id, const char *name, Array args)
 /// @param id The channel id
 /// @param method_name The method name, an arbitrary string
 /// @param args Array with method arguments
+/// @param timeout Max milliseconds to wait for the response, or -1 to wait forever.
 /// @param[out] error True if the return value is an error
 /// @return Whatever the remote method returned
-Object rpc_send_call(uint64_t id, const char *method_name, Array args, ArenaMem *result_mem,
-                     Error *err)
+Object rpc_send_call(uint64_t id, const char *method_name, Array args, int timeout,
+                     ArenaMem *result_mem, Error *err)
 {
   Channel *channel = NULL;
 
@@ -156,15 +161,19 @@ Object rpc_send_call(uint64_t id, const char *method_name, Array args, ArenaMem 
   log_request(SEND, channel->id, request_id, method_name);
 
   // Push the frame
-  ChannelCallFrame frame = { request_id, false, false, NIL, NULL };
+  ChannelCallFrame frame = { request_id, false, false, NIL, NULL, current_sctx };
   kv_push(rpc->call_stack, &frame);
-  LOOP_PROCESS_EVENTS_UNTIL(&main_loop, channel->events, -1, frame.returned || rpc->closed);
+  LOOP_PROCESS_EVENTS_UNTIL(&main_loop, channel->events, timeout, frame.returned || rpc->closed);
   (void)kv_pop(rpc->call_stack);
 
-  // !frame.returned implies rpc->closed.
   // If frame.returned is true, its memory needs to be freed, so don't return here.
   if (!frame.returned) {
-    api_set_error(err, kErrorTypeException, "Invalid channel: %" PRIu64, id);
+    if (rpc->closed) {
+      api_set_error(err, kErrorTypeException, "Invalid channel: %" PRIu64, id);
+    } else {
+      api_set_error(err, kErrorTypeException, "Request timed out after %d ms: %s", timeout,
+                    method_name);
+    }
     channel_decref(channel);
     return NIL;
   }
@@ -245,6 +254,9 @@ static ChannelCallFrame *find_call_frame(RpcState *rpc, uint32_t request_id)
 static void parse_msgpack(Channel *channel)
 {
   Unpacker *p = channel->rpc.unpacker;
+  char buf[256];
+  char *err = NULL;  // Peer sent invalid data.
+  int loglevel = LOGLVL_ERR;
   while (unpacker_advance(p)) {
     if (p->type == kMessageTypeRedrawEvent) {
       if (ui_client_attached) {
@@ -257,17 +269,21 @@ static void parse_msgpack(Channel *channel)
       }
       arena_mem_free(arena_finish(&p->arena));
     } else if (p->type == kMessageTypeResponse) {
-      ChannelCallFrame *frame = channel->rpc.client_type == kClientTypeMsgpackRpc
-                                ? find_call_frame(&channel->rpc, p->request_id)
-                                : kv_last(channel->rpc.call_stack);
-      if (frame == NULL || p->request_id != frame->request_id) {
-        char buf[256];
+      ChannelCallFrame *frame = find_call_frame(&channel->rpc, p->request_id);
+      if (frame == NULL && p->request_id < channel->rpc.next_request_id) {
+        // Late response to a timed-out request! Drop it.
+        DLOG("ch %" PRIu64 ": discarding response id=%" PRIu32, channel->id, p->request_id);
+        arena_mem_free(arena_finish(&p->arena));
+        continue;
+      }
+      if (frame == NULL || (channel->rpc.client_type != kClientTypeMsgpackRpc
+                            && frame != kv_last(channel->rpc.call_stack))) {
         snprintf(buf, sizeof(buf),
                  "ch %" PRIu64 " (type=%" PRIu32 ") returned a response with an unknown request "
                  "id %" PRIu32 ". Ensure the client is properly synchronized",
                  channel->id, (unsigned)channel->rpc.client_type, p->request_id);
-        chan_close_on_err(channel, buf, LOGLVL_ERR);
-        return;
+        err = buf;
+        break;
       }
       frame->returned = true;
       frame->errored = (p->error.type != kObjectTypeNil);
@@ -290,8 +306,8 @@ static void parse_msgpack(Channel *channel)
 
       Object res = p->result;
       if (p->result.type != kObjectTypeArray) {
-        chan_close_on_err(channel, "msgpack-rpc request args must be an array", LOGLVL_ERR);
-        return;
+        err = "msgpack-rpc request args must be an array";
+        break;
       }
       Array arg = res.data.array;
       handle_request(channel, p, arg);
@@ -299,7 +315,14 @@ static void parse_msgpack(Channel *channel)
   }
 
   if (unpacker_closed(p)) {
-    chan_close_on_err(channel, p->unpack_error.msg, LOGLVL_INF);
+    err = p->unpack_error.msg;
+    loglevel = LOGLVL_INF;
+  }
+  if (err) {
+    if (channel->id == ui_client_channel_id) {  // Server sent invalid (malicious?) data.
+      ui_client_set_error_exit(1, "Server sent invalid msgpack-rpc: %s", err);
+    }
+    chan_close_on_err(channel, err, loglevel);
     api_clear_error(&p->unpack_error);
   }
 }
@@ -309,6 +332,14 @@ static void handle_request(Channel *channel, Unpacker *p, Array args)
   FUNC_ATTR_NONNULL_ALL
 {
   assert(p->type == kMessageTypeRequest || p->type == kMessageTypeNotification);
+
+  // SECURITY: reject API calls from an untrusted peer. Else a malicious (remote) server could run
+  // arbitrary code in the local process.
+  if (!channel->trust && p->handler.fn && p->handler.fn != handle_nvim_error_event) {
+    api_set_error(&p->unpack_error, kErrorTypeException,
+                  "Rejected API call from untrusted peer: %s", p->handler.name);
+    p->handler.fn = NULL;
+  }
 
   if (!p->handler.fn) {
     send_error(channel, p->handler, p->type, p->request_id, p->unpack_error.msg);
@@ -363,7 +394,16 @@ static void request_event(void **argv)
     goto free_ret;
   }
 
+  const sctx_T save_current_sctx = current_sctx;
+  // Serves our rpcrequest() (a notification can't), use the caller's SID.
+  if (e->type == kMessageTypeRequest && kv_size(channel->rpc.call_stack) > 0) {
+    current_sctx = kv_last(channel->rpc.call_stack)->sctx;
+  } else {
+    api_set_sctx(channel->id);
+  }
   Object result = handler.fn(channel->id, e->args, &e->used_mem, &error);
+  current_sctx = save_current_sctx;
+
   if (e->type == kMessageTypeRequest || ERROR_SET(&error)) {
     // Send the response.
     serialize_response(channel, e->handler, e->type, e->request_id, &error, &result);
@@ -431,6 +471,9 @@ static void internal_read_event(void **argv)
 
   p->read_ptr = buffer->data;
   p->read_size = buffer->size;
+  if (unpacker_closed(p)) {
+    goto end;
+  }
   parse_msgpack(channel);
 
   if (p->read_size) {
@@ -440,6 +483,7 @@ static void internal_read_event(void **argv)
     }
   }
 
+end:
   channel_decref(channel);
   wstream_release_wbuffer(buffer);
 }
@@ -473,6 +517,18 @@ static void broadcast_event(const char *name, Array args)
   kvi_destroy(chans);
 }
 
+/// Checks if an open RPC channel has detach=false.
+static bool has_undetached_rpc_chan(void)
+{
+  Channel *chan;
+  map_foreach_value(&channels, chan, {
+    if (chan->is_rpc && !chan->rpc.closed && !chan->detach) {
+      return true;
+    }
+  });
+  return false;
+}
+
 /// Mark rpc state as closed, and release its reference to the channel.
 /// Don't call this directly, call channel_close(id, kChannelPartRpc, &error)
 void rpc_close(Channel *channel)
@@ -494,6 +550,12 @@ static void rpc_close_event(void **argv)
 
   channel_decref(channel);
 
+#ifdef MSWIN
+  // Unexpected disconnect (e.g. after ":detach!") does not call ui_detach_channel, unlike the
+  // normal ":detach" case, so we need to do some cleanup here.
+  bool ui_closed = channel->rpc.ui != NULL;
+#endif
+
   // No more I/O can happen on this channel. Remove UI if there is one attached.
   // Do this here instead of in rpc_free() which isn't always called on exit, so that
   // UILeave events behave consistently.
@@ -501,7 +563,7 @@ static void rpc_close_event(void **argv)
 
   bool is_ui_client = ui_client_channel_id && channel->id == ui_client_channel_id;
   if (is_ui_client) {
-    if (channel->streamtype != kChannelStreamProc) {
+    if (!exiting && channel->streamtype != kChannelStreamProc) {
       ui_client_attach_to_restarted_server(false);
     }
     if (ui_client_channel_id != channel->id) {
@@ -514,9 +576,16 @@ static void rpc_close_event(void **argv)
       return;
     }
     exit_on_closed_chan(0);
-  } else if (channel->streamtype == kChannelStreamStdio && !channel->detach) {
+  } else if (!channel->detach && !has_undetached_rpc_chan()) {
     exit_on_closed_chan(0);
   }
+#ifdef MSWIN
+  else if (ui_closed) {
+    // If the console belongs to the UI's host-terminal, swap to a hidden console, else closing that
+    // terminal would kill this server.
+    os_detach_ui_console(channel->streamtype == kChannelStreamStdio);
+  }
+#endif
 }
 
 void rpc_free(Channel *channel)
@@ -531,6 +600,7 @@ void rpc_free(Channel *channel)
 /// Closes a channel after receiving fatal error, and logs a message.
 static void chan_close_on_err(Channel *channel, char *msg, int loglevel)
 {
+  logmsg(loglevel, "RPC: ", NULL, -1, true, "%s", msg);
   for (size_t i = 0; i < kv_size(channel->rpc.call_stack); i++) {
     ChannelCallFrame *frame = kv_A(channel->rpc.call_stack, i);
     if (frame->returned) {
@@ -675,7 +745,7 @@ void rpc_set_client_info(uint64_t id, Dict info)
     chan->rpc.client_type = kClientTypeUnknown;
   }
 
-  channel_info_changed(chan, false);
+  channel_event(chan, EVENT_CHANINFO);
 }
 
 Dict rpc_client_info(Channel *chan)

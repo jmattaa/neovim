@@ -8,11 +8,11 @@
 #include "nvim/buffer_defs.h"
 #include "nvim/charset.h"
 #include "nvim/cursor.h"
-#include "nvim/edit.h"
 #include "nvim/eval/typval.h"
 #include "nvim/globals.h"
 #include "nvim/indent.h"
 #include "nvim/indent_c.h"
+#include "nvim/insert.h"
 #include "nvim/keycodes.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mark_defs.h"
@@ -37,6 +37,68 @@ typedef struct {
 } cpp_baseclass_cache_T;
 
 #include "indent_c.c.generated.h"
+
+/// Check if line[] contains a "//" comment, ignoring matches inside strings.
+/// Return MAXCOL if not, otherwise return the column.
+/// The line is scanned once (skipping strings), so this stays linear even on
+/// lines with many slashes (e.g. base64 data).
+int check_linecomment(const char *line)
+{
+  const char *p = line;  // scan from start
+  // skip Lispish one-line comments
+  if (curbuf->b_p_lisp) {
+    if (vim_strchr(p, ';') != NULL) {   // there may be comments
+      bool in_str = false;       // inside of string
+
+      while ((p = strpbrk(p, "\";")) != NULL) {
+        if (*p == '"') {
+          if (in_str) {
+            if (*(p - 1) != '\\') {             // skip escaped quote
+              in_str = false;
+            }
+          } else if (p == line || ((p - line) >= 2
+                                   // skip #\" form
+                                   && *(p - 1) != '\\' && *(p - 2) != '#')) {
+            in_str = true;
+          }
+        } else if (!in_str && ((p - line) < 2
+                               || (*(p - 1) != '\\' && *(p - 2) != '#'))
+                   && !is_pos_in_string(line, (colnr_T)(p - line))) {
+          break;                // found!
+        }
+        p++;
+      }
+    } else {
+      p = NULL;
+    }
+  } else {
+    // Scan the line once, skipping over strings, char constants and raw
+    // strings, instead of testing each '/' with is_pos_in_string() (which
+    // rescans from the start, making this quadratic on lines with many
+    // slashes).
+    for (; *p != NUL; p++) {
+      p = skip_string(p);
+      if (*p == NUL) {
+        break;
+      }
+      // Accept a double /, unless it's preceded with * and followed by
+      // *, because * / / * is an end and start of a C comment.
+      if (p[0] == '/' && p[1] == '/'
+          && (p == line || p[-1] != '*' || p[2] != '*')) {
+        break;
+      }
+    }
+    if (*p == NUL) {
+      p = NULL;
+    }
+  }
+
+  if (p == NULL) {
+    return MAXCOL;
+  }
+  return (int)(p - line);
+}
+
 // Find the start of a comment, not knowing if we are in a comment right now.
 // Search starts at w_cursor.lnum and goes backwards.
 // Return NULL when not inside a comment.
@@ -236,7 +298,7 @@ bool cin_is_cinword(const char *line)
 bool cindent_on(void)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
-  return !p_paste && (curbuf->b_p_cin || *curbuf->b_p_inde != NUL);
+  return !p_paste && (curbuf->b_p_cin || curbuf->b_p_inde.type != kCallbackNone);
 }
 
 // Skip over white space and C comments within the line.
@@ -436,7 +498,7 @@ static bool cin_is_compound_init(const char *s)
   while (*p) {
     if (*p == '=') {
       p = r = cin_skipcomment(p + 1);
-    } else if (!strncmp(p, "return", 6) && !vim_isIDc(p[6])
+    } else if (strncmp(p, "return", 6) == 0 && !vim_isIDc(p[6])
                && (p == s || (p > s && !vim_isIDc(p[-1])))) {
       p = r = cin_skipcomment(p + 6);
     } else {
@@ -1104,19 +1166,19 @@ static int cin_is_if_for_while_before_offset(const char *line, int *poffset)
   }
 
   offset -= 1;
-  if (!strncmp(line + offset, "if", 2)) {
+  if (strncmp(line + offset, "if", 2) == 0) {
     goto probablyFound;
   }
 
   if (offset >= 1) {
     offset -= 1;
-    if (!strncmp(line + offset, "for", 3)) {
+    if (strncmp(line + offset, "for", 3) == 0) {
       goto probablyFound;
     }
 
     if (offset >= 2) {
       offset -= 2;
-      if (!strncmp(line + offset, "while", 5)) {
+      if (strncmp(line + offset, "while", 5) == 0) {
         goto probablyFound;
       }
     }
@@ -2129,7 +2191,7 @@ int get_c_indent(void)
           if (start_off != 0) {
             amount += start_off;
           } else if (start_align == COM_RIGHT) {
-            amount += vim_strsize(lead_start) - vim_strsize(lead_middle);
+            amount += mb_string2cells(lead_start) - mb_string2cells(lead_middle);
           }
           break;
         }
@@ -2143,7 +2205,7 @@ int get_c_indent(void)
           if (off != 0) {
             amount += off;
           } else if (align == COM_RIGHT) {
-            amount += vim_strsize(lead_start) - vim_strsize(lead_middle);
+            amount += mb_string2cells(lead_start) - mb_string2cells(lead_middle);
           }
           done = true;
           break;
@@ -3792,7 +3854,7 @@ bool in_cinkeys(int keytyped, int when, bool line_is_empty)
     return false;
   }
 
-  if (*curbuf->b_p_inde != NUL) {
+  if (curbuf->b_p_inde.type != kCallbackNone) {
     look = curbuf->b_p_indk;            // 'indentexpr' set: use 'indentkeys'
   } else {
     look = curbuf->b_p_cink;            // 'indentexpr' empty: use 'cinkeys'
@@ -3989,7 +4051,7 @@ bool in_cinkeys(int keytyped, int when, bool line_is_empty)
 // Do C or expression indenting on the current line.
 void do_c_expr_indent(void)
 {
-  if (*curbuf->b_p_inde != NUL) {
+  if (curbuf->b_p_inde.type != kCallbackNone) {
     fixthisline(get_expr_indent);
   } else {
     fixthisline(get_c_indent);

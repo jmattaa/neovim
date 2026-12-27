@@ -18,9 +18,9 @@
 #include "nvim/buffer_defs.h"
 #include "nvim/change.h"
 #include "nvim/charset.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
 #include "nvim/drawscreen.h"
-#include "nvim/edit.h"
 #include "nvim/errors.h"
 #include "nvim/eval.h"
 #include "nvim/eval/typval.h"
@@ -44,6 +44,7 @@
 #include "nvim/help.h"
 #include "nvim/highlight_defs.h"
 #include "nvim/highlight_group.h"
+#include "nvim/insert.h"
 #include "nvim/macros_defs.h"
 #include "nvim/mark.h"
 #include "nvim/mbyte.h"
@@ -295,6 +296,18 @@ enum { QF_WINHEIGHT = 10, };  ///< default height for quickfix window
 // to make this a lot faster if there are multiple matches in the same file.
 static char *qf_last_bufname = NULL;
 static bufref_T qf_last_bufref = { NULL, 0, 0 };
+
+/// Getting the full name of a file can be slow, remember it for the next entry.
+/// Cleared when adding entries starts, since a relative name depends on the
+/// current directory.
+static char *qf_last_fname = NULL;
+static char *qf_last_fullname = NULL;
+
+static void qf_clear_fullname_cache(void)
+{
+  XFREE_CLEAR(qf_last_fname);
+  XFREE_CLEAR(qf_last_fullname);
+}
 
 static garray_T qfga;
 
@@ -593,9 +606,6 @@ static int efm_to_regpat(const char *efm, int len, efm_T *fmt_ptr, char *regpat)
 }
 
 static efm_T *fmt_start = NULL;  // cached across qf_parse_line() calls
-
-// callback function for 'quickfixtextfunc'
-static Callback qftf_cb;
 
 static void free_efm_list(efm_T **efm_first)
 {
@@ -1137,6 +1147,7 @@ static int qf_init_ext(qf_info_T *qi, int qf_idx, const char *restrict efile, bu
 
   // Do not used the cached buffer, it may have been wiped out.
   XFREE_CLEAR(qf_last_bufname);
+  qf_clear_fullname_cache();
 
   qf_alloc_fields(&fields);
   if (qf_setup_state(&state, enc, efile, tv, buf, lnumfirst, lnumlast) == FAIL) {
@@ -1946,18 +1957,22 @@ static int qf_add_entry(qf_list_T *qfl, char *dir, char *fname, char *module, in
     buf = buflist_findnr(qfp->qf_fnum);
   }
   if (fname != NULL) {
-    fullname = fix_fname(fname);
+    if (qf_last_fname == NULL || strcmp(fname, qf_last_fname) != 0) {
+      qf_clear_fullname_cache();
+      qf_last_fname = xstrdup(fname);
+      qf_last_fullname = fix_fname(fname);
+    }
+    fullname = qf_last_fullname;
   }
   qfp->qf_fname = NULL;
   if (buf != NULL && buf->b_ffname != NULL && fullname != NULL) {
-    if (path_fnamecmp(fullname, buf->b_ffname) != 0) {
+    if (!path_equal(fullname, buf->b_ffname, kPathCmpLiteral)) {
       p = path_try_shorten_fname(fullname);
       if (p != NULL) {
         qfp->qf_fname = xstrdup(p);
       }
     }
   }
-  xfree(fullname);
   qfp->qf_text = xstrdup(mesg);
   qfp->qf_lnum = lnum;
   qfp->qf_end_lnum = end_lnum;
@@ -2013,15 +2028,30 @@ static int qf_add_entry(qf_list_T *qfl, char *dir, char *fname, char *module, in
 }
 
 /// Resize quickfix stack to be able to hold n amount of lists.
-void qf_resize_stack(int n)
+/// Returns FAIL on failure and OK on success.
+int qf_resize_stack(int n)
 {
   assert(ql_info != NULL);
+  // Resizing moves the lists, which may be in use by the quickfix code
+  // that triggered an autocommand.
+  if (quickfix_busy > 0) {
+    return FAIL;
+  }
+
   qf_resize_stack_base(ql_info, n);
+  return OK;
 }
 
 /// Resize location list stack for window 'wp' to be able to hold n amount of lists.
-void ll_resize_stack(win_T *wp, int n)
+/// Returns FAIL on failure and OK on success.
+int ll_resize_stack(win_T *wp, int n)
 {
+  // Resizing moves the lists, which may be in use by the quickfix code
+  // that triggered an autocommand.
+  if (quickfix_busy > 0) {
+    return FAIL;
+  }
+
   // check if given window is a location list window;
   // if so then sync its 'lhistory' to the parent window or vice versa
   if (IS_LL_WINDOW(wp)) {
@@ -2032,6 +2062,7 @@ void ll_resize_stack(win_T *wp, int n)
 
   qf_info_T *qi = ll_get_or_alloc_list(wp);
   qf_resize_stack_base(qi, n);
+  return OK;
 }
 
 /// Resize quickfix/location lists stack to be able to hold n amount of lists.
@@ -2348,8 +2379,12 @@ static int qf_get_fnum(qf_list_T *qfl, char *directory, char *fname)
     buf = qf_last_bufref.br_buf;
     xfree(ptr.data);
   } else {
-    xfree(qf_last_bufname);
+    // buflist_new() may trigger autocommands that run a quickfix command,
+    // don't leave a pointer to freed memory.
+    XFREE_CLEAR(qf_last_bufname);
     buf = buflist_new(bufname.data, NULL, 0, BLN_NOOPT);
+    // An autocommand may have set the cached name.
+    xfree(qf_last_bufname);
     qf_last_bufname = (bufname.data == ptr.data)
                       ? bufname.data : xmemdupz(bufname.data, bufname.size);
     set_bufref(&qf_last_bufref, buf);
@@ -2682,7 +2717,7 @@ static win_T *qf_find_help_win(void)
   FUNC_ATTR_PURE FUNC_ATTR_WARN_UNUSED_RESULT
 {
   FOR_ALL_WINDOWS_IN_TAB(wp, curtab) {
-    if (bt_help(wp->w_buffer) && !wp->w_config.hide && wp->w_config.focusable) {
+    if (bt_help(wp->w_buffer) && win_is_focusable(wp)) {
       return wp;
     }
   }
@@ -2968,6 +3003,13 @@ static int qf_jump_edit_buffer(qf_info_T *qi, qfline_T *qf_ptr, int forceit, int
       no_write_message();
       return FAIL;
     }
+
+    // Set the previous context mark when going to another buffer, like
+    // buflist_getfile() does for a normal file.
+    if (qf_ptr->qf_fnum != curbuf->b_fnum) {
+      setpcmark();
+    }
+
     retval = do_ecmd(qf_ptr->qf_fnum, NULL, NULL, NULL, 1,
                      ECMD_HIDE + ECMD_SET_HELP,
                      prev_winid == curwin->handle ? curwin : NULL);
@@ -3027,6 +3069,10 @@ static int qf_jump_edit_buffer(qf_info_T *qi, qfline_T *qf_ptr, int forceit, int
     return QF_ABORT;
   }
 
+  // Check if the list was changed.  The pointers may happen to be identical,
+  // thus also check qf_changedtick.  Autocommands may have moved the lists
+  // in the stack, get the current list again.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3092,7 +3138,7 @@ static void qf_jump_goto_line(linenr_T qf_lnum, int qf_col, char qf_viscol, char
     // Move the cursor to the first line in the buffer
     pos_T save_cursor = curwin->w_cursor;
     curwin->w_cursor.lnum = 0;
-    if (!do_search(NULL, '/', '/', qf_pattern, strlen(qf_pattern), 1, SEARCH_KEEP, NULL)) {
+    if (!do_search(NULL, '/', '/', qf_pattern, strlen(qf_pattern), 1, SEARCH_KEEP, p_magic, NULL)) {
       curwin->w_cursor = save_cursor;
     }
   }
@@ -3128,7 +3174,7 @@ static void qf_jump_print_msg(qf_info_T *qi, int qf_index, qfline_T *qf_ptr, buf
   if (curbuf == old_curbuf && curwin->w_cursor.lnum == old_lnum) {
     msg_scroll = true;
   } else if ((msg_scrolled == 0 || (p_ch == 0 && msg_scrolled == 1))
-             && shortmess(SHM_OVERALL)) {
+             && shortmess(kShmOverall)) {
     msg_scroll = false;
   }
   msg_ext_set_kind("quickfix");
@@ -3158,6 +3204,8 @@ static int qf_jump_open_window(qf_info_T *qi, qfline_T *qf_ptr, bool newwin, boo
       return FAIL;
     }
   }
+  // Autocommands may have moved the lists in the stack.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3183,6 +3231,8 @@ static int qf_jump_open_window(qf_info_T *qi, qfline_T *qf_ptr, bool newwin, boo
       return FAIL;
     }
   }
+  // Autocommands may have moved the lists in the stack.
+  qfl = qf_get_curlist(qi);
   if (old_qf_curlist != qi->qf_curlist
       || old_changetick != qfl->qf_changedtick
       || !is_qf_entry_present(qfl, qf_ptr)) {
@@ -3328,6 +3378,8 @@ failed:
   }
 theend:
   if (qi != NULL) {
+    // Autocommands may have moved the lists in the stack.
+    qfl = qf_get_curlist(qi);
     qfl->qf_ptr = qf_ptr;
     qfl->qf_index = qf_index;
   }
@@ -3471,6 +3523,8 @@ void qf_list(exarg_T *eap)
   }
 
   // Shorten all the file names, so that it is easy to read.
+  char cwd[MAXPATHL];
+  refresh_cwd(cwd);
   shorten_fnames(false);
 
   // Get the attributes for the different quickfix highlight items.  Note
@@ -3895,12 +3949,12 @@ static int qf_goto_cwindow(const qf_info_T *qi, bool resize, int sz, bool vertsp
 static void qf_set_cwindow_options(void)
 {
   // switch off 'swapfile'
-  set_option_value_give_err(kOptSwapfile, BOOLEAN_OPTVAL(false), OPT_LOCAL);
-  set_option_value_give_err(kOptBuftype, STATIC_CSTR_AS_OPTVAL("quickfix"), OPT_LOCAL);
-  set_option_value_give_err(kOptBufhidden, STATIC_CSTR_AS_OPTVAL("hide"), OPT_LOCAL);
+  set_option_value_give_err(kOptSwapfile, BOOLEAN_OBJ(false), OPT_LOCAL);
+  set_option_value_give_err(kOptBuftype, STATIC_CSTR_AS_OBJ("quickfix"), OPT_LOCAL);
+  set_option_value_give_err(kOptBufhidden, STATIC_CSTR_AS_OBJ("hide"), OPT_LOCAL);
   RESET_BINDING(curwin);
   curwin->w_p_diff = false;
-  set_option_value_give_err(kOptFoldmethod, STATIC_CSTR_AS_OPTVAL("manual"), OPT_LOCAL);
+  set_option_value_give_err(kOptFoldmethod, STATIC_CSTR_AS_OBJ("manual"), OPT_LOCAL);
 }
 
 // Open a new quickfix or location list window, load the quickfix buffer and
@@ -4165,14 +4219,6 @@ static buf_T *qf_find_buf(qf_info_T *qi)
 }
 
 /// Process the 'quickfixtextfunc' option value.
-const char *did_set_quickfixtextfunc(optset_T *args FUNC_ATTR_UNUSED)
-{
-  if (option_set_callback_func(p_qftf, &qftf_cb) == FAIL) {
-    return e_invarg;
-  }
-  return NULL;
-}
-
 /// Update the w:quickfix_title variable in the quickfix/location list window in
 /// all the tab pages.
 static void qf_update_win_titlevar(qf_info_T *qi)
@@ -4225,11 +4271,11 @@ static void qf_update_buffer(qf_info_T *qi, qfline_T *old_last)
   // autocommands may cause trouble
   incr_quickfix_busy();
 
-  aco_save_T aco = { 0 };
+  CtxSwitch aco = { 0 };
 
   if (old_last == NULL) {
     // set curwin/curbuf to buf and save a few things
-    aucmd_prepbuf(&aco, buf);
+    ctx_switch(&aco, NULL, NULL, buf, 0);
   }
 
   qf_update_win_titlevar(qi);
@@ -4259,7 +4305,7 @@ static void qf_update_buffer(qf_info_T *qi, qfline_T *old_last)
     qf_win_pos_update(qi, 0);
 
     // restore curwin/curbuf and a few other things
-    aucmd_restbuf(&aco);
+    ctx_restore(&aco);
   }
 
   // Only redraw when added lines are visible.  This avoids flickering when
@@ -4337,7 +4383,7 @@ static int qf_buf_add_line(qf_list_T *qfl, buf_T *buf, linenr_T lnum, const qfli
 // the quickfix window for the entries 'start_idx' to 'end_idx'.
 static list_T *call_qftf_func(qf_list_T *qfl, int qf_winid, int start_idx, int end_idx)
 {
-  Callback *cb = &qftf_cb;
+  Callback *cb = &p_qftf;
   list_T *qftf_list = NULL;
   static bool recursive = false;
 
@@ -4428,8 +4474,10 @@ static void qf_fill_buffer(qf_list_T *qfl, buf_T *buf, qfline_T *old_last, int q
 
   // Check if there is anything to display
   if (qfl != NULL && qfl->qf_start != NULL) {
-    char dirname[MAXPATHL];
+    const unsigned save_qfid = qfl->qf_id;
+    const int save_changedtick = qfl->qf_changedtick;
 
+    char dirname[MAXPATHL];
     *dirname = NUL;
 
     linenr_T lnum;
@@ -4450,7 +4498,12 @@ static void qf_fill_buffer(qf_list_T *qfl, buf_T *buf, qfline_T *old_last, int q
     int prev_bufnr = -1;
     bool invalid_val = false;
 
-    while (lnum < qfl->qf_count) {
+    // The 'quickfixtextfunc' function may have changed the list, then the
+    // entries may have been freed and the buffer was already updated.
+    const bool list_changed = qfl->qf_id != save_qfid
+                              || qfl->qf_changedtick != save_changedtick;
+
+    while (!list_changed && lnum < qfl->qf_count) {
       char *qftf_str = NULL;
 
       // Use the text supplied by the user defined function (if any).
@@ -4478,11 +4531,12 @@ static void qf_fill_buffer(qf_list_T *qfl, buf_T *buf, qfline_T *old_last, int q
         qftf_li = TV_LIST_ITEM_NEXT(qftf_list, qftf_li);
       }
     }
-    if (old_last == NULL) {
+    if (old_last == NULL && !list_changed) {
       // Delete the empty line which is now at the end
       ml_delete(lnum + 1);
     }
 
+    tv_list_unref(qftf_list);
     qfga_clear();
   }
 
@@ -4494,7 +4548,7 @@ static void qf_fill_buffer(qf_list_T *qfl, buf_T *buf, qfline_T *old_last, int q
     // resembles reading a file into a buffer, it's more logical when using
     // autocommands.
     curbuf->b_ro_locked++;
-    set_option_value_give_err(kOptFiletype, STATIC_CSTR_AS_OPTVAL("qf"), OPT_LOCAL);
+    set_option_value_give_err(kOptFiletype, STATIC_CSTR_AS_OBJ("qf"), OPT_LOCAL);
     curbuf->b_p_ma = false;
 
     curbuf->b_keep_filetype = true;  // don't detect 'filetype'
@@ -5375,7 +5429,7 @@ void ex_cfile(exarg_T *eap)
     }
   }
   if (*eap->arg != NUL) {
-    set_option_direct(kOptErrorfile, CSTR_AS_OPTVAL(eap->arg), 0, 0);
+    set_option_direct(kOptErrorfile, CSTR_AS_OBJ(eap->arg), 0, 0);
   }
 
   char *enc = (*curbuf->b_p_menc != NUL) ? curbuf->b_p_menc : p_menc;
@@ -5625,7 +5679,7 @@ static bool vgr_match_buflines(qf_list_T *qfl, char *fname, buf_T *buf, char *sp
         }
       }
     }
-    line_breakcheck();
+    fast_breakcheck();
     if (got_int) {
       break;
     }
@@ -5761,6 +5815,9 @@ static int vgr_process_files(win_T *wp, qf_info_T *qi, vgr_args_T *cmd_args, boo
         smsg(0, _("Cannot open file \"%s\""), fname);
       }
     } else {
+      // Autocommands may have added entries from another directory.
+      qf_clear_fullname_cache();
+
       // Try for a match in all lines of the buffer.
       // For ":1vimgrep" look for first match only.
       bool found_match = vgr_match_buflines(qf_get_curlist(qi),
@@ -5820,11 +5877,11 @@ static int vgr_process_files(win_T *wp, qf_info_T *qi, vgr_args_T *cmd_args, boo
           // need to be done now, in that buffer.  And the modelines
           // need to be done (again).  But not the window-local
           // options!
-          aco_save_T aco = { 0 };
-          aucmd_prepbuf(&aco, buf);
+          CtxSwitch aco = { 0 };
+          ctx_switch(&aco, NULL, NULL, buf, 0);
           apply_autocmds(EVENT_FILETYPE, buf->b_p_ft, buf->b_fname, true, buf);
           do_modelines(OPT_NOWIN);
-          aucmd_restbuf(&aco);
+          ctx_restore(&aco);
         }
       }
     }
@@ -5984,8 +6041,8 @@ static buf_T *load_dummy_buffer(char *fname, char *dirname_start, char *resultin
     // Make sure this buffer isn't wiped out by autocommands.
     newbuf->b_locked++;
     // set curwin/curbuf to buf and save a few things
-    aco_save_T aco = { 0 };
-    aucmd_prepbuf(&aco, newbuf);
+    CtxSwitch aco = { 0 };
+    ctx_switch(&aco, NULL, NULL, newbuf, 0);
 
     // Need to set the filename for autocommands.
     setfname(curbuf, fname, NULL, false);
@@ -6018,7 +6075,7 @@ static buf_T *load_dummy_buffer(char *fname, char *dirname_start, char *resultin
     }
 
     // Restore curwin/curbuf and a few other things.
-    aucmd_restbuf(&aco);
+    ctx_restore(&aco);
 
     if (newbuf_to_wipe.br_buf != NULL && bufref_valid(&newbuf_to_wipe)) {
       block_autocmds();
@@ -6778,6 +6835,8 @@ static int qf_add_entries(qf_info_T *qi, int qf_idx, list_T *list, char *title, 
   int retval = OK;
   bool valid_entry = false;
 
+  qf_clear_fullname_cache();
+
   // If there's an entry selected in the quickfix list, remember its location
   // (file, line, column), so we can select the nearest entry in the updated
   // quickfix list.
@@ -7173,7 +7232,7 @@ int set_errorlist(win_T *wp, list_T *list, int action, char *title, dict_T *what
   return retval;
 }
 
-static bool mark_quickfix_user_data(qf_info_T *qi, int copyID)
+static bool mark_quickfix_user_data(qf_info_T *qi, int64_t copyID)
 {
   bool abort = false;
   for (int i = 0; i < qi->qf_maxcount && !abort; i++) {
@@ -7196,7 +7255,7 @@ static bool mark_quickfix_user_data(qf_info_T *qi, int copyID)
 
 /// Mark the quickfix context and callback function as in use for all the lists
 /// in a quickfix stack.
-static bool mark_quickfix_ctx(qf_info_T *qi, int copyID)
+static bool mark_quickfix_ctx(qf_info_T *qi, int64_t copyID)
 {
   bool abort = false;
 
@@ -7216,13 +7275,25 @@ static bool mark_quickfix_ctx(qf_info_T *qi, int copyID)
 
 /// Mark the context of the quickfix list and the location lists (if present) as
 /// "in use". So that garbage collection doesn't free the context.
-bool set_ref_in_quickfix(int copyID)
+bool set_ref_in_quickfix(int64_t copyID)
 {
   assert(ql_info != NULL);
   if (mark_quickfix_ctx(ql_info, copyID)
       || mark_quickfix_user_data(ql_info, copyID)
-      || set_ref_in_callback(&qftf_cb, copyID, NULL, NULL)) {
+      || set_ref_in_callback(&p_qftf, copyID, NULL, NULL)) {
     return true;
+  }
+
+  // Location list stacks that are waiting to be freed are no longer used
+  // by a window, but they are still freed later.
+  for (qf_delq_T *q = qf_delq_head; q != NULL; q = q->next) {
+    if (mark_quickfix_ctx(q->qi, copyID)) {
+      return true;
+    }
+
+    if (mark_quickfix_user_data(q->qi, copyID)) {
+      return true;
+    }
   }
 
   FOR_ALL_TAB_WINDOWS(tp, win) {
@@ -7542,7 +7613,7 @@ static void hgr_search_file(qf_list_T *qfl, char *fname, regmatch_T *p_regmatch)
       xfree(line);
     }
     lnum++;
-    line_breakcheck();
+    fast_breakcheck();
   }
   fclose(fd);
 }
@@ -7626,6 +7697,7 @@ void ex_helpgrep(exarg_T *eap)
   }
 
   incr_quickfix_busy();
+  qf_clear_fullname_cache();
 
   // Check for a specified language
   char *const lang = check_help_lang(eap->arg);
@@ -7655,7 +7727,7 @@ void ex_helpgrep(exarg_T *eap)
     // Darn, some plugin changed the value.  If it's still empty it was
     // changed and restored, need to restore in the complicated way.
     if (*p_cpo == NUL) {
-      set_option_value_give_err(kOptCpoptions, CSTR_AS_OPTVAL(save_cpo), 0);
+      set_option_value_give_err(kOptCpoptions, CSTR_AS_OBJ(save_cpo), 0);
     }
     free_string_option(save_cpo);
   }
@@ -7709,6 +7781,7 @@ void free_quickfix(void)
     qf_free_all(win);
   }
 
+  callback_free(&p_qftf);
   ga_clear(&qfga);
 }
 #endif

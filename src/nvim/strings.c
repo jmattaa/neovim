@@ -1784,6 +1784,13 @@ int vim_vsnprintf_typval(char *str, size_t str_m, const char *fmt, va_list ap_st
                         va_arg(ap, const char *)));
 
           if (!str_arg) {
+#ifdef ENABLE_ASAN_UBSAN
+            // this is only for vsnprintf() emulation, v:_null_string handled in tv_str()
+            if (!tvs) {
+              __sanitizer_print_stack_trace();
+              __sanitizer_report_error_summary("SUMMARY: NULL argument passed to %s");
+            }
+#endif
             str_arg = "[NULL]";
             str_arg_l = 6;
           } else if (!precision_specified) {
@@ -2787,9 +2794,14 @@ void f_strdisplaywidth(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 /// "strwidth()" function
 void f_strwidth(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 {
-  const char *const s = tv_get_string(&argvars[0]);
-
-  rettv->vval.v_number = (varnumber_T)mb_string2cells(s);
+  varnumber_T ret = 0;
+  StrCharInfo ci = utf_ptr2StrCharInfo(tv_get_string(&argvars[0]));
+  while (*ci.ptr != NUL) {
+    ClusterInfo cli = utf_ClusterInfo(ci);
+    ret += ci.chr.value < 0x80 ? 1 : cli.cells;  // "A Tab character is counted as one cell"
+    ci = cli.next;
+  }
+  rettv->vval.v_number = ret;
 }
 
 /// "strcharpart()" function

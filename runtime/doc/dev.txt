@@ -4,6 +4,7 @@
                             NVIM REFERENCE MANUAL
 
 
+==============================================================================
 Development of Nvim                                     *development* *dev*
 
 This reference describes design constraints and guidelines, for developing
@@ -248,10 +249,13 @@ Docstring format:
   0), it is marked as "experimental".
   - See scripts/util.lua for the mapping of api-level to Nvim version.
 - Use `@deprecated` to mark deprecated functions.
+- For callable module tables, document `__call` in `setmetatable(M, { ... })`.
 - Use `@nodoc` to prevent documentation generation.
-- Use `@private` if the function is internal or otherwise non-public.
+- Use `@private` for private functions.
   - Naming a function with an underscore prefix ("_foo", not "foo") implies
     `@nodoc` and `@private`.
+- Use `@internal` for non-public functions shared across Nvim modules, or
+  `@class (internal)` for shared internal types. Both hide generated docs.
 - Use `@inlinedoc` to inline `@class` blocks into `@param` blocks.
   E.g. >lua
       --- Object with fields:
@@ -358,7 +362,7 @@ preference):
 4. `on_error` callback
   - For async and "visitors" traversing a graph, where many errors may be
     collected while work continues.
-5. `vim.notify` (sometimes with optional `opts.silent` (async, visitors))
+5. `nvim_echo` (consider `opts.silent` for async/visitors)
   - High-level / application-level messages. End-user invokes these directly.
 
 
@@ -409,9 +413,16 @@ API PATTERNS                                                *dev-api-patterns*
     filter(…, opts, fn)
     -- ❌ NO:
     filter(…, fn, opts)
-- Expose a `config(opts)` function if the module accepts user configuration.
-  If `opts` is omitted (or `nil`) it returns the current configuration.
-  - Example: See |vim.diagnostic.config()|.
+- If the module or topic wants to support configuration:
+  - Prefer a new 'option' (or family of related options, or "xxoptions" style
+    such as 'jumpoptions'). Options get these benefits "for free":
+    - Completion: `:set a<tab>`, `:lua vim.o.a<tab>`
+    - |OptionSet| event
+    - Scopes: global/buf/win/tab (can start as global, then "graduate" later)
+    - UI: `:verbose set`, `:options`, etc.
+  - Alternatively if the editor |options| system absolutely doesn't fit: Expose
+    a `config(opts)` interface (example: |vim.diagnostic.config()|). If `opts`
+    is omitted (or `nil`) it returns the current configuration.
 - "Enable" ("toggle") interface and behavior:
   - `enable(…, nil)` and `enable(…, {buf=nil})` are synonyms and control
     the "global" enablement of a feature.
@@ -438,7 +449,7 @@ API PATTERNS                                                *dev-api-patterns*
 NAMING                                                            *dev-naming*
 
 Naming is exceedingly important: the name of a thing is the primary interface
-for uses it, discusses it, searches for it, shares it... Consistent
+for using it, discussing it, searching for it, sharing it... Consistent
 naming in the stdlib, API, and UI helps both users and developers discover and
 intuitively understand related concepts ("families"), and reduces cognitive
 burden. Discoverability encourages code re-use and likewise avoids redundant,
@@ -718,6 +729,7 @@ versions of Nvim may add new items to existing events. The API is strongly
 backwards-compatible, but clients must not break if new (optional) fields are
 added to existing events.
 
+
 STANDARD FEATURES
 
 External UIs are expected to implement these common features:
@@ -741,6 +753,14 @@ External UIs are expected to implement these common features:
   The "url" attr should be presented as a clickable hyperlink.
 - Handle the "restart" UI event so that |:restart| works.
 - Detect capslock and show an indicator if capslock is active.
+
+
+SECURITY                                                    *dev-ui-security*
+
+For security, UIs should treat the server as untrusted, because it may be on
+another machine (e.g. |--remote-ui| or |:connect|):
+- Reject server-to-client API calls.
+- Never let UI events choose local files or programs.
 
 
 MULTIGRID UI                                                *dev-ui-multigrid*

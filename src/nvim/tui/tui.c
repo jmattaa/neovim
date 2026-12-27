@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include "nvim/api/private/defs.h"
 #include "nvim/api/private/helpers.h"
 #include "nvim/ascii_defs.h"
+#include "nvim/charset.h"
 #include "nvim/cursor_shape.h"
 #include "nvim/event/defs.h"
 #include "nvim/event/loop.h"
@@ -35,6 +37,7 @@
 #include "nvim/os/input.h"
 #include "nvim/os/os.h"
 #include "nvim/os/os_defs.h"
+#include "nvim/os/time.h"
 #include "nvim/strings.h"
 #include "nvim/tui/input.h"
 #include "nvim/tui/termdef_field_defs.h"
@@ -104,6 +107,7 @@ struct TUIData {
   bool mouse_enabled_save;
   bool title_enabled;
   bool sync_output;
+  bool sync_output_active;
   bool busy, is_invisible, want_invisible;
   bool set_cursor_color_as_str;
   bool cursor_has_color;
@@ -117,7 +121,7 @@ struct TUIData {
     bool resize_events : 1;
   } modes;
 
-  FILE *screenshot;
+  StringBuilder *screenshot;  ///< Captures output instead of writing it to the terminal.
   cursorentry_T cursor_shapes[SHAPE_IDX_COUNT];
   HlAttrs clear_attrs;
   kvec_t(HlAttrs) attrs;
@@ -146,6 +150,11 @@ struct TUIData {
   StringBuilder urlbuf;  ///< Re-usable buffer for writing OSC 8 control sequences
   Arena ti_arena;
 };
+
+typedef enum {
+  kFlushBufPartial,
+  kFlushBufFinal,
+} FlushBufFinish;
 
 static bool cursor_style_enabled = false;
 #include "tui/tui.c.generated.h"
@@ -355,7 +364,7 @@ void tui_query_bg_color(TUIData *tui)
   FUNC_ATTR_NONNULL_ALL
 {
   tui_query_bg_color_noflush(tui);
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 }
 
 /// Use $NVIM_TERMDEFS to apply user overrides to terminfo. This is our own homebaked "terminfo",
@@ -521,14 +530,16 @@ static void terminfo_start(TUIData *tui)
   char *konsolev_env = os_getenv("KONSOLE_VERSION");
   char *term_program_version_env = os_getenv("TERM_PROGRAM_VERSION");
 
-  int vtev = vte_version_env ? (int)strtol(vte_version_env, NULL, 10) : 0;
+  char *vte_version_end = vte_version_env;
+  int vtev = vte_version_env ? getdigits_int(&vte_version_end, false, 0) : 0;
   bool iterm_env = termprg && strstr(termprg, "iTerm.app");
   bool nsterm = (termprg && strstr(termprg, "Apple_Terminal"))
                 || terminfo_is_term_family(term, "nsterm");
   bool konsole = terminfo_is_term_family(term, "konsole")
                  || os_env_exists("KONSOLE_PROFILE_NAME", true)
                  || os_env_exists("KONSOLE_DBUS_SESSION", true);
-  int konsolev = konsolev_env ? (int)strtol(konsolev_env, NULL, 10)
+  char *konsolev_end = konsolev_env;
+  int konsolev = konsolev_env ? getdigits_int(&konsolev_end, false, 0)
                               : (konsole ? 1 : 0);
   bool wezterm = strequal(termprg, "WezTerm");
   const char *weztermv = wezterm ? term_program_version_env : NULL;
@@ -632,7 +643,7 @@ static void terminfo_start(TUIData *tui)
       ELOG("uv_pipe_open failed: %s", uv_strerror(ret));
     }
   }
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 
   xfree(term);
   xfree(colorterm);
@@ -688,27 +699,20 @@ static void terminfo_disable(TUIData *tui)
   out(tui, S_LEN("\x1b[c"));
 
   // Immediately flush the buffer and wait for the DA1 response.
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 }
 
 /// Disable the alternate screen and prepare for the TUI to close.
-static void terminfo_stop(TUIData *tui)
+static void terminfo_stop(TUIData *tui, bool keep_altscreen)
 {
-  if (ui_client_exit_status == 0 && ui_client_error_exit > 0) {
-    ui_client_exit_status = ui_client_error_exit;
-  }
-
-  // If Nvim exited with nonzero status, without indicating this was an
-  // intentional exit (like `:1cquit`), it likely was an internal failure.
-  // Don't clobber the stderr error message in this case. #21608
-  if (ui_client_exit_status == MAX(ui_client_error_exit, 0)) {
+  if (!keep_altscreen) {
     // Position the cursor on the last screen line, below all the text
     cursor_goto(tui, tui->height - 1, 0);
     // Exit alternate screen.
     terminfo_out(tui, kTerm_exit_ca_mode);
   }
 
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
   uv_tty_reset_mode();
   uv_close((uv_handle_t *)&tui->output_handle, NULL);
   uv_run(&tui->write_loop, UV_RUN_DEFAULT);
@@ -744,10 +748,10 @@ static void tui_terminal_after_startup(TUIData *tui)
   // Emit this after Nvim startup, not during.  This works around a tmux
   // 2.3 bug(?) which caused slow drawing during startup.  #7649
   out_len(tui, tui->terminfo_ext.enable_focus_reporting);
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 }
 
-void tui_stop(TUIData *tui)
+void tui_stop(TUIData *tui, bool keep_altscreen)
   FUNC_ATTR_NONNULL_ALL
 {
   if (uv_is_closing((uv_handle_t *)&tui->output_handle)) {
@@ -761,14 +765,15 @@ void tui_stop(TUIData *tui)
   terminfo_disable(tui);
 
   // Wait until DA1 response is received, or stdin is closed (#35744).
+  uint64_t wait_start = os_hrtime();
   LOOP_PROCESS_EVENTS_UNTIL(tui->loop, tui->loop->events, EXIT_TIMEOUT_MS,
                             tui->stopped || tui->input.read_stream.did_eof);
-  if (!tui->stopped && !tui->input.read_stream.did_eof) {
+  if (!tui->stopped && (os_hrtime() - wait_start) / 1000000 >= EXIT_TIMEOUT_MS) {
     WLOG("TUI: timed out waiting for DA1 response");
   }
   tui->stopped = true;
 
-  tui_terminal_stop(tui);
+  tui_terminal_stop(tui, keep_altscreen);
   stream_set_blocking(tui->input.in_fd, true);   // normalize stream (#2598)
   tinput_destroy(&tui->input);
   signal_watcher_stop(&tui->winch_handle);
@@ -788,11 +793,11 @@ static void tui_stop_cb(TUIData *tui)
 ///
 /// This is called after we receive the response to the DA1 request sent from
 /// terminfo_disable.
-static void tui_terminal_stop(TUIData *tui)
+static void tui_terminal_stop(TUIData *tui, bool keep_altscreen)
   FUNC_ATTR_NONNULL_ALL
 {
   tinput_stop(&tui->input);
-  terminfo_stop(tui);
+  terminfo_stop(tui, keep_altscreen);
 }
 
 /// Returns true if UI `ui` is stopped.
@@ -829,6 +834,15 @@ static void sigwinch_cb(SignalWatcher *watcher, int signum, void *cbdata)
   tui_guess_size(tui);
 }
 
+/// Gets the attributes of highlight `id`, or the default attributes if the server didn't define it.
+static HlAttrs get_attrs(TUIData *tui, int id)
+{
+  if (id < 0 || (size_t)id >= kv_size(tui->attrs)) {
+    return HLATTRS_INIT;
+  }
+  return kv_A(tui->attrs, (size_t)id);
+}
+
 static bool attrs_differ(TUIData *tui, int id1, int id2, bool rgb)
 {
   if (id1 == id2) {
@@ -836,8 +850,8 @@ static bool attrs_differ(TUIData *tui, int id1, int id2, bool rgb)
   } else if (id1 < 0 || id2 < 0) {
     return true;
   }
-  HlAttrs a1 = kv_A(tui->attrs, (size_t)id1);
-  HlAttrs a2 = kv_A(tui->attrs, (size_t)id2);
+  HlAttrs a1 = get_attrs(tui, id1);
+  HlAttrs a2 = get_attrs(tui, id2);
 
   if (a1.url != a2.url) {
     return true;
@@ -867,7 +881,7 @@ static void update_attrs(TUIData *tui, int attr_id)
     return;
   }
   tui->print_attr_id = attr_id;
-  HlAttrs attrs = kv_A(tui->attrs, (size_t)attr_id);
+  HlAttrs attrs = get_attrs(tui, attr_id);
   int attr = tui->rgb ? attrs.rgb_ae_attr : attrs.cterm_ae_attr;
 
   bool bold = attr & HL_BOLD;
@@ -1090,6 +1104,10 @@ static void print_cell(TUIData *tui, char *buf, sattr_T attr)
 static bool cheap_to_print(TUIData *tui, int row, int col, int next)
 {
   UGrid *grid = &tui->grid;
+  // Cursor may be outside the grid (the server's `grid_cursor_goto` is not validated).
+  if (row < 0 || row >= grid->height || col + next > grid->width) {
+    return false;
+  }
   UCell *cell = grid->cells[row] + col;
   while (next) {
     next--;
@@ -1229,7 +1247,7 @@ static void print_spaces(TUIData *tui, int width)
     if (left == 0) {
       break;  // likely: didn't need to flush for sm0l spaces
     }
-    flush_buf(tui);
+    flush_buf(tui, kFlushBufPartial);
   }
 
   grid->col += width;
@@ -1384,7 +1402,7 @@ void tui_grid_clear(TUIData *tui, Integer g)
 
 void tui_grid_cursor_goto(TUIData *tui, Integer grid, Integer row, Integer col)
 {
-  // cursor position is validated in tui_flush
+  // Applied by tui_flush().
   tui->row = (int)row;
   tui->col = (int)col;
 }
@@ -1399,7 +1417,7 @@ static CursorShape tui_cursor_decode_shape(const char *shape_str)
   } else if (strequal(shape_str, "horizontal")) {
     shape = SHAPE_HOR;
   } else {
-    WLOG("Unknown shape value '%s'", shape_str);
+    WLOG("Unknown shape value '%.100s'", shape_str);
     shape = SHAPE_BLOCK;
   }
   return shape;
@@ -1424,8 +1442,8 @@ static cursorentry_T decode_cursor_entry(Dict args)
     char *key = args.items[i].key.data;
     Object value = args.items[i].value;
 
-    if (strequal(key, "cursor_shape")) {
-      r.shape = tui_cursor_decode_shape(args.items[i].value.data.string.data);
+    if (strequal(key, "cursor_shape") && value.type == kObjectTypeString) {
+      r.shape = tui_cursor_decode_shape(value.data.string.data);
     } else if (strequal(key, "blinkon")) {
       r.blinkon = (int)value.data.integer;
     } else if (strequal(key, "blinkoff")) {
@@ -1445,11 +1463,11 @@ void tui_mode_info_set(TUIData *tui, bool guicursor_enabled, Array args)
     return;
   }
 
-  assert(args.size);
-
   // cursor style entries as defined by `shape_table`.
-  for (size_t i = 0; i < args.size; i++) {
-    assert(args.items[i].type == kObjectTypeDict);
+  for (size_t i = 0; i < MIN(args.size, SHAPE_IDX_COUNT); i++) {
+    if (args.items[i].type != kObjectTypeDict) {
+      continue;
+    }
     cursorentry_T r = decode_cursor_entry(args.items[i].data.dict);
     tui->cursor_shapes[i] = r;
   }
@@ -1501,10 +1519,12 @@ static void tui_set_mode(TUIData *tui, ModeShape mode)
   if (!cursor_style_enabled) {
     tui_cursor_reset_style(tui);
     return;
+  } else if ((size_t)mode >= SHAPE_IDX_COUNT) {
+    return;
   }
   cursorentry_T c = tui->cursor_shapes[mode];
 
-  if (c.id != 0 && c.id < (int)kv_size(tui->attrs) && tui->rgb) {
+  if (c.id > 0 && c.id < (int)kv_size(tui->attrs) && tui->rgb) {
     HlAttrs aep = kv_A(tui->attrs, c.id);
 
     tui->want_invisible = aep.hl_blend == 100;
@@ -1576,6 +1596,12 @@ void tui_grid_scroll(TUIData *tui, Integer g, Integer startrow, Integer endrow, 
                      Integer endcol, Integer rows, Integer cols FUNC_ATTR_UNUSED)
 {
   UGrid *grid = &tui->grid;
+  if (startrow < 0 || startrow > endrow || endrow > grid->height || startcol < 0
+      || startcol >= endcol || endcol > grid->width || rows < startrow - endrow
+      || rows > endrow - startrow) {
+    ELOG("Invalid UI event: 'grid_scroll' out of range");
+    return;
+  }
   int top = (int)startrow;
   int bot = (int)endrow - 1;
   int left = (int)startcol;
@@ -1652,6 +1678,11 @@ int32_t tui_add_url(TUIData *tui, const char *url)
 
 void tui_hl_attr_define(TUIData *tui, Integer id, HlAttrs attrs, HlAttrs cterm_attrs, Array info)
 {
+  // Bound `id` so its allocation size can't overflow (kv_a() may double the capacity).
+  if (id < 0 || (uint64_t)id >= SIZE_MAX / sizeof(HlAttrs) / 2) {
+    ELOG("Invalid UI event: 'hl_attr_define' out of range");
+    return;
+  }
   attrs.cterm_ae_attr = cterm_attrs.cterm_ae_attr;
   attrs.cterm_fg_color = cterm_attrs.cterm_fg_color;
   attrs.cterm_bg_color = cterm_attrs.cterm_bg_color;
@@ -1671,12 +1702,12 @@ void tui_visual_bell(TUIData *tui)
   } else {
     out(tui, S_LEN("\x1b[?5h"));
 
-    flush_buf(tui);
+    flush_buf(tui, kFlushBufFinal);
     uv_sleep(100);  // typically either 100 or 200 in terminfo. 100 seems enough
 
     out(tui, S_LEN("\x1b[?5l"));
   }
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 }
 
 void tui_default_colors_set(TUIData *tui, Integer rgb_fg, Integer rgb_bg, Integer rgb_sp,
@@ -1693,10 +1724,16 @@ void tui_default_colors_set(TUIData *tui, Integer rgb_fg, Integer rgb_bg, Intege
   invalidate(tui, 0, tui->grid.height, 0, tui->grid.width);
 }
 
-/// Writes directly to the TTY, bypassing the buffer.
+/// Writes to the TTY, or buffers (to avoid "tearing") if a frame is being assembled (or output is
+/// already buffered).
 void tui_ui_send(TUIData *tui, String content)
   FUNC_ATTR_NONNULL_ALL
 {
+  if (kv_size(tui->invalid_regions) || tui->bufpos > 0) {
+    // Append to buffer instead of writing directly.
+    out(tui, content.data, content.size);
+    return;
+  }
   uv_write_t req;
   uv_buf_t buf = { .base = content.data, .len = UV_BUF_LEN(content.size) };
   int ret = uv_write(&req, (uv_stream_t *)&tui->output_handle, &buf, 1, NULL);
@@ -1752,7 +1789,7 @@ void tui_flush(TUIData *tui)
 
   cursor_goto(tui, tui->row, tui->col);
 
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
 }
 
 /// Dumps termcap info to the messages area, if 'verbose' >= 3.
@@ -1797,9 +1834,15 @@ void tui_suspend(TUIData *tui)
 static void tui_suspend_cb(TUIData *tui)
   FUNC_ATTR_NONNULL_ALL
 {
-  tui_terminal_stop(tui);
+  tui_terminal_stop(tui, false);
   stream_set_blocking(tui->input.in_fd, true);   // normalize stream (#2598)
 
+  // Stop a parent sharing our process group (e.g. `fish -c`) first, so it can't reap our stop
+  // while still running and then exit instead of waiting for us when resumed.
+  pid_t ppid = getppid();
+  if (getpgid(ppid) == getpgrp()) {
+    kill(ppid, SIGSTOP);
+  }
   // Avoid os/signal.c SIGTSTP handler. ex_stop calls auto_writeall. #33258
   kill(0, SIGSTOP);
 
@@ -1833,7 +1876,7 @@ void tui_set_title(TUIData *tui, String title)
     if ((sizeof tui->buf - tui->bufpos) < title.size + 2 * TERMINFO_SEQ_LIMIT) {
       // The sequence to set title, is usually an OSC sequence that cannot be cut in half.
       // flush buffer prior to printing to avoid this
-      flush_buf(tui);
+      flush_buf(tui, kFlushBufFinal);
     }
     terminfo_out(tui, kTerm_to_status_line);
     out(tui, title.data, title.size);
@@ -1849,20 +1892,16 @@ void tui_set_icon(TUIData *tui, String icon)
 {
 }
 
-void tui_screenshot(TUIData *tui, String path)
+/// Captures the output to redraw the whole screen, into `out`.
+void tui_screenshot(TUIData *tui, StringBuilder *out)
 {
-  FILE *f = fopen(path.data, "w");
-  if (f == NULL) {
-    return;
-  }
-
   UGrid *grid = &tui->grid;
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
   grid->row = 0;
   grid->col = 0;
 
-  tui->screenshot = f;
-  fprintf(f, "%d,%d\n", grid->height, grid->width);
+  tui->screenshot = out;
+  kv_printf(*out, "%d,%d\n", grid->height, grid->width);
   terminfo_out(tui, kTerm_clear_screen);
   for (int i = 0; i < grid->height; i++) {
     cursor_goto(tui, i, 0);
@@ -1873,10 +1912,8 @@ void tui_screenshot(TUIData *tui, String path)
       print_cell(tui, buf, cell.attr);
     }
   }
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufFinal);
   tui->screenshot = NULL;
-
-  fclose(f);
 }
 
 void tui_option_set(TUIData *tui, String name, Object value)
@@ -1913,11 +1950,17 @@ void tui_option_set(TUIData *tui, String name, Object value)
   }
 }
 
-void tui_chdir(TUIData *tui, String path)
+/// Sets CWD of the TUI. Some programs (tmux) look at CWD of the foreground process. #21771
+void tui_chdir(TUIData *tui, String path, String host)
 {
+  char local_host[UV_MAXHOSTNAMESIZE];
+  os_get_hostname(local_host, sizeof(local_host));
+  if (!strequal(host.data, local_host)) {
+    return;  // Path is on another machine.
+  }
   int err = uv_chdir(path.data);
   if (err != 0) {
-    ELOG("Failed to chdir to %s: %s", path.data, uv_strerror(err));
+    ELOG("Failed to chdir to %.100s: %s", path.data, uv_strerror(err));
   }
 }
 
@@ -1926,9 +1969,13 @@ void tui_raw_line(TUIData *tui, Integer g, Integer linerow, Integer startcol, In
                   const sattr_T *attrs)
 {
   UGrid *grid = &tui->grid;
+  if (linerow < 0 || linerow >= grid->height || startcol < 0 || startcol > endcol
+      || endcol > clearcol || clearcol > grid->width) {
+    ELOG("Invalid UI event: 'grid_line' out of range");
+    return;
+  }
   for (Integer c = startcol; c < endcol; c++) {
     grid->cells[linerow][c].data = chunk[c - startcol];
-    assert((size_t)attrs[c - startcol] < kv_size(tui->attrs));
     grid->cells[linerow][c].attr = attrs[c - startcol];
   }
   UGRID_FOREACH_CELL(grid, (int)linerow, (int)startcol, (int)endcol, {
@@ -2044,12 +2091,12 @@ static void out(TUIData *tui, const char *str, size_t len)
   size_t available = sizeof(tui->buf) - tui->bufpos;
 
   if (len > available) {
-    flush_buf(tui);
+    flush_buf(tui, kFlushBufPartial);
     if (len > sizeof(tui->buf)) {
       // Don't use tui->buf[] when the string to output is too long. #30794
       tui->buf_to_flush = (char *)str;
       tui->bufpos = len;
-      flush_buf(tui);
+      flush_buf(tui, kFlushBufPartial);
       return;
     }
   }
@@ -2072,7 +2119,7 @@ void out_printf(TUIData *tui, size_t limit, const char *fmt, ...)
   assert(limit <= sizeof(tui->buf));
   size_t available = sizeof(tui->buf) - tui->bufpos;
   if (available < limit) {
-    flush_buf(tui);
+    flush_buf(tui, kFlushBufPartial);
   }
 
   va_list ap;
@@ -2123,7 +2170,7 @@ static void terminfo_print(TUIData *tui, TerminfoDef what, TPVAR *params)
   }
 
   // try again with fresh buffer
-  flush_buf(tui);
+  flush_buf(tui, kFlushBufPartial);
   size_t len = terminfo_fmt(tui->buf + tui->bufpos, tui->buf + sizeof(tui->buf), str, params);
   if (len > 0) {
     tui->bufpos += len;
@@ -2160,8 +2207,8 @@ static bool term_has_truecolor(TUIData *tui, const char *colorterm)
   }
 
   // Check for setrgbf and setrgbb
-  bool setrgbf = tui->ti.defs[kTerm_set_rgb_foreground];
-  bool setrgbb = tui->ti.defs[kTerm_set_rgb_background];
+  bool setrgbf = tui->ti.defs[kTerm_set_rgb_foreground] != NULL;
+  bool setrgbb = tui->ti.defs[kTerm_set_rgb_background] != NULL;
 
   return setrgbf && setrgbb;
 }
@@ -2202,6 +2249,7 @@ static void patch_terminfo_bugs(TUIData *tui, const char *term, const char *colo
                                && strstr(colorterm, "mate-terminal");
   bool true_xterm = xterm && !!xterm_version && !bsdvt;
   bool cygwin = terminfo_is_term_family(term, "cygwin");
+  bool ghostty = terminfo_is_term_family(term, "xterm-ghostty");
 
   const char *fix_normal = tui->ti.defs[kTerm_cursor_normal];
   if (fix_normal) {
@@ -2277,6 +2325,12 @@ static void patch_terminfo_bugs(TUIData *tui, const char *term, const char *colo
     // 2017-04 terminfo.src has older control sequences.
     terminfo_set_str(tui, kTerm_enter_ca_mode, "\x1b[?1049h");
     terminfo_set_str(tui, kTerm_exit_ca_mode, "\x1b[?1049l");
+    // rxvt-unicode has a default steady block cursor, though there's an option
+    // to initialize it with an underline https://cvs.schmorp.de/rxvt-unicode/src/init.C?revision=1.351&view=markup#l727
+    // \x1b[0 q doesn't work because it makes it a blinking block https://cvs.schmorp.de/rxvt-unicode/src/command.C?revision=1.605&view=markup#l4122
+    // We can't really account for that, so just set it to steady block and hope for the best.
+    terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b[2 q");
+    terminfo_set_str(tui, kTerm_set_cursor_style, "\x1b[%p1%d q");
   } else if (screen) {
     // per the screen manual; 2017-04 terminfo.src lacks these.
     terminfo_set_if_empty(tui, kTerm_to_status_line, "\x1b_");
@@ -2361,74 +2415,60 @@ static void patch_terminfo_bugs(TUIData *tui, const char *term, const char *colo
   // Dickey ncurses terminfo includes Ss/Se capabilities since 2011-07-14. So
   // adding them to terminal types, that have such control sequences but lack
   // the correct terminfo entries, is a fixup, not an augmentation.
-  if (tui->ti.defs[kTerm_set_cursor_style] == NULL) {
-    // DECSCUSR (cursor shape) is widely supported.
-    // https://github.com/gnachman/iTerm2/pull/92
-    if ((!bsdvt && (!konsolev || konsolev >= 180770))
-        && ((xterm && !vte_version)  // anything claiming xterm compat
-            // per MinTTY 0.4.3-1 release notes from 2009
-            || putty
-            // per https://chromium.googlesource.com/apps/libapps/+/a5fb83c190aa9d74f4a9bca233dac6be2664e9e9/hterm/doc/ControlSequences.md
-            || hterm
-            // per https://bugzilla.gnome.org/show_bug.cgi?id=720821
-            || (vte_version >= 3900)
-            || (konsolev >= 180770)  // #9364
-            || tmux       // per tmux manual page
-            // https://lists.gnu.org/archive/html/screen-devel/2013-03/msg00000.html
-            || screen
-            || st         // #7641
-            || rxvt       // per command.C
-            // per analysis of VT100Terminal.m
-            || iterm || iterm_pretending_xterm
-            || teraterm   // per TeraTerm "Supported Control Functions" doco
-            || alacritty  // https://github.com/jwilm/alacritty/pull/608
-            || cygwin
-            || foot
-            // Some linux-type terminals implement the xterm extension.
-            // Example: console-terminal-emulator from the nosh toolset.
-            || (linuxvt
-                && (xterm_version || (vte_version > 0) || colorterm)))) {
-      terminfo_set_str(tui, kTerm_set_cursor_style, "\x1b[%p1%d q");
-      terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b[ q");
-    } else if (linuxvt) {
-      // Linux uses an idiosyncratic escape code to set the cursor shape and
-      // does not support DECSCUSR.
-      // See http://linuxgazette.net/137/anonymous.html for more info
-      terminfo_set_str(tui, kTerm_set_cursor_style,
-                       "\x1b[?"
-                       "%?"
-                       // The parameter passed to Ss is the DECSCUSR parameter, so the
-                       // terminal capability has to translate into the Linux idiosyncratic
-                       // parameter.
-                       //
-                       // linuxvt only supports block and underline. It is also only
-                       // possible to have a steady block (no steady underline)
-                       "%p1%{2}%<" "%t%{8}"       // blink block
-                       "%e%p1%{2}%=" "%t%{112}"   // steady block
-                       "%e%p1%{3}%=" "%t%{4}"     // blink underline (set to half block)
-                       "%e%p1%{4}%=" "%t%{4}"     // steady underline
-                       "%e%p1%{5}%=" "%t%{2}"     // blink bar (set to underline)
-                       "%e%p1%{6}%=" "%t%{2}"     // steady bar
-                       "%e%{0}"                   // anything else
-                       "%;" "%dc");
-      terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b[?c");
-    } else if (konsolev > 0 && konsolev < 180770) {
-      // Konsole before version 18.07.70: set up a nonce profile. This has
-      // side effects on temporary font resizing. #6798
-      terminfo_set_str(tui, kTerm_set_cursor_style,
-                       TMUX_WRAP(tmux,
-                                 "\x1b]50;CursorShape=%?"
-                                 "%p1%{3}%<" "%t%{0}"    // block
-                                 "%e%p1%{5}%<" "%t%{2}"  // underline
-                                 "%e%{1}"                // everything else is bar
-                                 "%;%d;BlinkingCursorEnabled=%?"
-                                 "%p1%{1}%<" "%t%{1}"  // Fortunately if we exclude zero as special,
-                                 "%e%p1%{1}%&"  // in all other cases we can treat bit #0 as a flag.
-                                 "%;%d\x07"));
-      terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b]50;\x07");
-    } else {
-      tui->ti.defs[kTerm_reset_cursor_style] = NULL;
-    }
+  // DECSCUSR (cursor shape) is widely supported.
+  // https://github.com/gnachman/iTerm2/pull/92
+  if (!bsdvt
+      && (putty         // per MinTTY 0.4.3-1 release notes from 2009
+          // per https://chromium.googlesource.com/apps/libapps/+/a5fb83c190aa9d74f4a9bca233dac6be2664e9e9/hterm/doc/ControlSequences.md
+          || hterm
+          // per https://bugzilla.gnome.org/show_bug.cgi?id=720821
+          || vte_version
+          || konsolev   // #9364
+          || tmux       // per tmux manual page
+          // https://lists.gnu.org/archive/html/screen-devel/2013-03/msg00000.html
+          || screen
+          || st         // #7641
+          // https://github.com/gnachman/iTerm2/pull/651
+          || iterm || iterm_pretending_xterm
+          || teraterm   // per TeraTerm "Supported Control Functions" doco
+          || alacritty  // https://github.com/jwilm/alacritty/pull/608
+          || cygwin
+          || foot
+          || kitty      // https://github.com/kovidgoyal/kitty/pull/9929
+          || ghostty    // https://github.com/ghostty-org/ghostty/pull/12487
+          // Some linux-type terminals implement the xterm extension.
+          // Example: console-terminal-emulator from the nosh toolset.
+          || (linuxvt
+              && (xterm_version || colorterm)))) {
+    terminfo_set_str(tui, kTerm_set_cursor_style, "\x1b[%p1%d q");
+    terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b[0 q");
+  } else if (linuxvt) {
+    // Linux uses an idiosyncratic escape code to set the cursor shape and
+    // does not support DECSCUSR.
+    // See http://linuxgazette.net/137/anonymous.html for more info
+    terminfo_set_str(tui, kTerm_set_cursor_style,
+                     "\x1b[?"
+                     "%?"
+                     // The parameter passed to Ss is the DECSCUSR parameter, so the
+                     // terminal capability has to translate into the Linux idiosyncratic
+                     // parameter.
+                     //
+                     // linuxvt only supports block and underline. It is also only
+                     // possible to have a steady block (no steady underline)
+                     "%p1%{2}%<" "%t%{8}"       // blink block
+                     "%e%p1%{2}%=" "%t%{112}"   // steady block
+                     "%e%p1%{3}%=" "%t%{4}"     // blink underline (set to half block)
+                     "%e%p1%{4}%=" "%t%{4}"     // steady underline
+                     "%e%p1%{5}%=" "%t%{2}"     // blink bar (set to underline)
+                     "%e%p1%{6}%=" "%t%{2}"     // steady bar
+                     "%e%{0}"                   // anything else
+                     "%;" "%dc");
+    terminfo_set_str(tui, kTerm_reset_cursor_style, "\x1b[?c");
+  } else if (!bsdvt && xterm) {
+    terminfo_set_if_empty(tui, kTerm_set_cursor_style, "\x1b[%p1%d q");
+    // xterm has a configurable cursor, but the default is 2, and 0 doesn't
+    // reset to default. #41047
+    terminfo_set_if_empty(tui, kTerm_reset_cursor_style, "\x1b[2 q");
   }
 
   xfree(xterm_version);
@@ -2578,98 +2618,96 @@ static bool should_invisible(TUIData *tui)
   return tui->busy || tui->want_invisible;
 }
 
-/// Write the sequence to begin flushing output to `buf`.
-/// If 'termsync' is set and the terminal supports synchronized output, begin synchronized update.
-/// Otherwise, hide the cursor to avoid cursor jumping.
-///
-/// @param buf  the buffer to write the sequence to
-/// @param len  the length of `buf`
-static size_t flush_buf_start(TUIData *tui, char *buf, size_t len)
-  FUNC_ATTR_NONNULL_ALL
-{
-  if (tui->sync_output && tui->has_sync_mode) {
-    return xstrlcpy(buf, "\x1b[?2026h", len);
-  } else if (!tui->is_invisible) {
-    tui->is_invisible = true;
-
-    // TODO(bfredl): zero-param terminfo strings should be pre-filtered so we can just
-    // return a cached string here
-    TPVAR null_params[9] = { 0 };
-    const char *str = tui->ti.defs[kTerm_cursor_invisible];
-    if (str != NULL) {
-      return terminfo_fmt(buf, buf + len, str, null_params);
-    }
-  }
-
-  return 0;
-}
-
-/// Write the sequence to end flushing output to `buf`.
-/// If 'termsync' is set and the terminal supports synchronized output, end synchronized update.
-/// Otherwise, make the cursor visible again.
-///
-/// @param buf  the buffer to write the sequence to
-/// @param len  the length of `buf`
-static size_t flush_buf_end(TUIData *tui, char *buf, size_t len)
-  FUNC_ATTR_NONNULL_ALL
-{
-  size_t offset = 0;
-  if (tui->sync_output && tui->has_sync_mode) {
-#define SYNC_END "\x1b[?2026l"
-    memcpy(buf, SYNC_END, sizeof SYNC_END);
-    offset += sizeof SYNC_END - 1;
-  }
-
-  const char *str = NULL;
-  if (tui->is_invisible && !should_invisible(tui)) {
-    str = tui->ti.defs[kTerm_cursor_normal];
-    tui->is_invisible = false;
-  } else if (!tui->is_invisible && should_invisible(tui)) {
-    str = tui->ti.defs[kTerm_cursor_invisible];
-    tui->is_invisible = true;
-  }
-  TPVAR null_params[9] = { 0 };
-  if (str != NULL) {
-    offset += terminfo_fmt(buf + offset, buf + len, str, null_params);
-  }
-
-  return offset;
-}
-
 /// Flushes the rendered buffer to the TTY.
 ///
 /// @see tui_flush
-static void flush_buf(TUIData *tui)
+static void flush_buf(TUIData *tui, FlushBufFinish finish)
+  FUNC_ATTR_NONNULL_ALL
 {
+  bool should_be_invisible = should_invisible(tui);
+
+  // Nothing to flush unless a final flush must end an active synchronized update.
+  if (tui->bufpos <= 0 && tui->is_invisible == should_be_invisible
+      && !(finish == kFlushBufFinal && tui->sync_output_active)) {
+    return;
+  }
+
   uv_write_t req;
   uv_buf_t bufs[3];
   char pre[32];
   char post[32];
+  size_t pre_len = 0;
+  size_t post_len = 0;
+  TPVAR null_params[9] = { 0 };
 
-  if (tui->bufpos <= 0 && tui->is_invisible == should_invisible(tui)) {
-    return;
+  // Begin flushing output. If 'termsync' is set and the terminal supports synchronized
+  // output, begin synchronized update.
+  if (!tui->sync_output_active && tui->sync_output && tui->has_sync_mode) {
+    static const char sync_start[] = "\x1b[?2026h";
+    memcpy(pre, sync_start, sizeof sync_start);
+    pre_len += sizeof sync_start - 1;
+    tui->sync_output_active = true;
+  } else if (!tui->sync_output_active && !tui->is_invisible) {
+    // Otherwise, hide the cursor to avoid cursor jumping.
+    tui->is_invisible = true;
+
+    // TODO(bfredl): zero-param terminfo strings should be pre-filtered so we can just
+    // return a cached string here
+    const char *str = tui->ti.defs[kTerm_cursor_invisible];
+    if (str != NULL) {
+      pre_len += terminfo_fmt(pre + pre_len, pre + sizeof(pre), str, null_params);
+    }
+  }
+
+  // End synchronized update on the final flush.
+  if (finish == kFlushBufFinal && tui->sync_output_active) {
+    static const char sync_end[] = "\x1b[?2026l";
+    memcpy(post, sync_end, sizeof sync_end);
+    post_len += sizeof sync_end - 1;
+    tui->sync_output_active = false;
+  }
+
+  // Once synchronized output has ended, or when it was not active, make the cursor
+  // visible or invisible according to the current TUI state.
+  if (!tui->sync_output_active) {
+    const char *str = NULL;
+    if (tui->is_invisible && !should_be_invisible) {
+      str = tui->ti.defs[kTerm_cursor_normal];
+      tui->is_invisible = false;
+    } else if (!tui->is_invisible && should_be_invisible) {
+      str = tui->ti.defs[kTerm_cursor_invisible];
+      tui->is_invisible = true;
+    }
+    if (str != NULL) {
+      post_len += terminfo_fmt(post + post_len, post + sizeof(post), str, null_params);
+    }
   }
 
   bufs[0].base = pre;
-  bufs[0].len = UV_BUF_LEN(flush_buf_start(tui, pre, sizeof(pre)));
+  bufs[0].len = UV_BUF_LEN(pre_len);
 
   bufs[1].base = tui->buf_to_flush != NULL ? tui->buf_to_flush : tui->buf;
   bufs[1].len = UV_BUF_LEN(tui->bufpos);
 
   bufs[2].base = post;
-  bufs[2].len = UV_BUF_LEN(flush_buf_end(tui, post, sizeof(post)));
+  bufs[2].len = UV_BUF_LEN(post_len);
 
   if (tui->screenshot) {
     for (size_t i = 0; i < ARRAY_SIZE(bufs); i++) {
-      fwrite(bufs[i].base, bufs[i].len, 1, tui->screenshot);
+      kv_concat_len(*tui->screenshot, bufs[i].base, bufs[i].len);
     }
   } else {
-    int ret
-      = uv_write(&req, (uv_stream_t *)&tui->output_handle, bufs, ARRAY_SIZE(bufs), NULL);
-    if (ret) {
-      ELOG("uv_write failed: %s", uv_strerror(ret));
+    unsigned nbufs = ARRAY_SIZE(bufs);
+    while (nbufs > 0 && bufs[nbufs - 1].len == 0) {
+      nbufs--;  // Trim trailing zero-length buffers. https://github.com/libuv/libuv/issues/5182
     }
-    uv_run(&tui->write_loop, UV_RUN_DEFAULT);
+    if (nbufs > 0) {
+      int ret = uv_write(&req, (uv_stream_t *)&tui->output_handle, bufs, nbufs, NULL);
+      if (ret) {
+        ELOG("uv_write failed: %s", uv_strerror(ret));
+      }
+      uv_run(&tui->write_loop, UV_RUN_DEFAULT);
+    }
   }
   tui->buf_to_flush = NULL;
   tui->bufpos = 0;

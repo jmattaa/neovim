@@ -1,5 +1,6 @@
 local t = require('test.unit.testutil')
-local itp = t.gen_itp(it)
+local describe = t.describe
+local itp = t.gen_itp(t.it)
 
 local cimport = t.cimport
 local eq = t.eq
@@ -124,6 +125,12 @@ describe('env.c', function()
       eq(true, cimp.os_setenv_append_path(to_cstr('/foo/bar/baz.exe')))
       -- Must not have duplicate separators. #7377
       eq('/a/b/c:/foo/bar', os.getenv('PATH'))
+    end)
+
+    itp('does not append redundant directory in $PATH #22572', function()
+      os_setenv('PATH', '/foo/bar/:/a/b/c', true)
+      eq(false, cimp.os_setenv_append_path(to_cstr('/foo/bar/baz.exe')))
+      eq('/foo/bar/:/a/b/c', os.getenv('PATH'))
     end)
 
     itp('returns false if `fname` is not absolute', function()
@@ -254,7 +261,7 @@ describe('env.c', function()
     eq(OK, os_unsetenv(name))
     neq(value, os_getenv(name))
     -- Depending on the platform the var might be unset or set as ''
-    assert.True(os_getenv(name) == nil or os_getenv(name) == '')
+    t.ok(os_getenv(name) == nil or os_getenv(name) == '')
     if os_getenv(name) == nil then
       eq(false, os_env_exists(name, false))
     end
@@ -320,6 +327,8 @@ describe('env.c', function()
       local hostname_buf = cstr(255, '')
       cimp.os_get_hostname(hostname_buf, 255)
       eq(hostname, (ffi.string(hostname_buf)))
+      cimp.os_get_hostname(hostname_buf, 3) -- Truncates.
+      eq(hostname:sub(1, 2), (ffi.string(hostname_buf)))
     end)
   end)
 
@@ -372,8 +381,8 @@ describe('env.c', function()
       local dst = cstr(256, '~' .. curuser)
       cimp.expand_env_esc(src, dst, 256, NULL, false, NULL)
       local len = string.len(ffi.string(dst))
-      assert.True(len > 56)
-      assert.True(len < 256)
+      t.ok(len > 56)
+      t.ok(len < 256)
     end)
 
     itp('respects `dstlen` without expansion', function()

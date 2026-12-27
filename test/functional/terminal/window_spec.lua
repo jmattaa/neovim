@@ -3,6 +3,7 @@ local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
 local tt = require('test.functional.testterm')
+local describe, it, before_each = t.describe, t.it, t.before_each
 local feed_data = tt.feed_data
 local feed_csi = tt.feed_csi
 local feed, clear = n.feed, n.clear
@@ -15,6 +16,8 @@ local eval = n.eval
 local skip = t.skip
 local is_os = t.is_os
 local testprg = n.testprg
+local api = n.api
+local fn = n.fn
 
 describe(':terminal window', function()
   before_each(clear)
@@ -33,6 +36,33 @@ describe(':terminal window', function()
     command('new')
     eq({ 1, 1, 1 }, eval('[&l:wrap, &wrap, &g:wrap]'))
     eq({ 1, 1, 1 }, eval('[&l:list, &list, &g:list]'))
+  end)
+
+  it('keeps the cursor put on resize when the line above it is full width', function()
+    local screen = Screen.new(50, 7)
+    local buf = api.nvim_create_buf(true, true)
+    local chan = api.nvim_open_term(buf, {})
+    api.nvim_win_set_buf(0, buf)
+    feed('i')
+    api.nvim_chan_send(chan, 'l1\r\nl2\r\nl3\r\nl4\r\n' .. ('A'):rep(50) .. '\r\nX')
+    screen:expect([[
+      l1                                                |
+      l2                                                |
+      l3                                                |
+      l4                                                |
+      AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|
+      X^                                                 |
+      {5:-- TERMINAL --}                                    |
+    ]])
+    screen:try_resize(50, 6)
+    screen:expect([[
+      l2                                                |
+      l3                                                |
+      l4                                                |
+      AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|
+      X^                                                 |
+      {5:-- TERMINAL --}                                    |
+    ]])
   end)
 
   it('resets horizontal scroll on resize #35331', function()
@@ -61,19 +91,58 @@ describe(':terminal window', function()
 
     feed([[<C-\><C-N><C-W>o]])
     screen:expect([[
-      interact $ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA         |
-      ^                                                  |
-                                                        |*5
+      interact $ AAAAAAAAAAAAAAAAAAAAAAAAAAAAA^A         |
+                                                        |*6
     ]])
     -- Window with less room scrolls anyway to keep its cursor in-view.
-    feed('gg$20<C-W>v')
+    feed('gg25|20<C-W>v')
     screen:expect([[
-      interact $ AAAAAAAAAAAAAAAAAA│$ AAAAAAAAAAAAAAAAA^A|
-      AAAAAAAAAAAA                 │AAA                 |
+      interact $ AAAAAAAAAAAAAAAAAA│act $ AAAAAAAAAAAAA^A|
+      AAAAAAAAAAAA                 │AAAAAAA             |
                                    │                    |*3
       {119:1000                          }{120:1002                }|
                                                         |
     ]])
+  end)
+
+  it('keeps the view on the same lines when its width changes', function()
+    Screen.new(40, 8)
+    local buf = api.nvim_create_buf(true, true)
+    local chan = api.nvim_open_term(buf, {})
+    api.nvim_win_set_buf(0, buf)
+    local term_win = api.nvim_get_current_win()
+    local lines = {}
+    for i = 0, 29 do
+      table.insert(lines, ('L%02d'):format(i) .. ('.'):rep((i * 7) % 35))
+    end
+    api.nvim_chan_send(chan, table.concat(lines, '\r\n'))
+    -- Waits for the last line, which is too long for half the window, to be wrapped or not.
+    local function wait_last_line_wrapped(wrapped)
+      retry(nil, nil, function()
+        eq(not wrapped, vim.startswith(api.nvim_buf_get_lines(buf, -2, -1, true)[1], 'L29'))
+      end)
+    end
+    wait_last_line_wrapped(false)
+
+    -- Returns the line IDs at the top of the terminal window and under its cursor.
+    local function view_ids()
+      local topline = eval(('getwininfo(%d)[0].topline'):format(term_win))
+      local cursor = api.nvim_win_get_cursor(term_win)[1]
+      local function id(lnum)
+        return api.nvim_buf_get_lines(buf, lnum - 1, lnum, true)[1]:sub(1, 3)
+      end
+      return { id(topline), id(cursor) }
+    end
+
+    local top = fn.search('^L10', 'n')
+    fn.winrestview({ topline = top, lnum = top + 2 })
+    eq({ 'L10', 'L12' }, view_ids())
+    command('vnew')
+    wait_last_line_wrapped(true)
+    eq({ 'L10', 'L12' }, view_ids())
+    command('close')
+    wait_last_line_wrapped(false)
+    eq({ 'L10', 'L12' }, view_ids())
   end)
 end)
 
@@ -173,12 +242,12 @@ describe(':terminal window', function()
       ]])
       feed_data('\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
       screen:expect([[
-        {121:++ 7  }                                            |
-        {121:++ 8  }abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR|
-        {121:++ 9  }STUVWXYZ                                    |
-        {121:++10  }abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR|
-        {121:++11  }STUVWXYZrows: 6, cols: 44                   |
-        {121:++12  }^                                            |
+        {121:++{MATCH: [78]}  }                                            |
+        {121:++{MATCH: [89]}  }abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR|
+        {121:++{MATCH:[ 1][09]}  }STUVWXYZ                                    |
+        {121:++{MATCH:1[01]}  }abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR|
+        {121:++{MATCH:1[12]}  }STUVWXYZrows: 6, cols: 44                   |
+        {121:++{MATCH:1[23]}  }^                                            |
         {5:-- TERMINAL --}                                    |
       ]])
     end)
@@ -360,7 +429,7 @@ describe(':terminal window', function()
       rows: 5, cols: 25        │rows: 5, cols: 25       |
       ^                         │                        |
                                │                        |*2
-      {120:<o [-] 3,0-1          All }{119:< [-] 2,0-1          Top}|
+      {120:<o [-] 3,0-1          All }{119:< [-] 2,0-1          All}|
       {5:-- TERMINAL --}                                    |
     ]])
     command("call win_execute(win_getid(winnr('#')), 'call cursor(1, 1)')")
@@ -394,7 +463,7 @@ describe(':terminal window', function()
       cool line 8                                       |
       cool line 9                                       |
       cool line 10                                      |
-      {5:-- TERMINAL --}                  6,1           Bot |
+      {5:-- TERMINAL --}                  6,1            Bot|
     ]])
     command('call nvim_win_set_cursor(0, [1, 0])')
     screen:expect_unchanged()
@@ -407,7 +476,7 @@ describe(':terminal window', function()
       cool line 8                                       |
       cool line 9                                       |
       cool line 10                                      |
-      {5:-- TERMINAL --}                  7,5           Bot |
+      {5:-- TERMINAL --}                  7,5            Bot|
     ]])
     -- Check topline correct after leaving terminal mode.
     -- The new cursor position is one column left of the terminal's actual cursor position.
@@ -419,7 +488,7 @@ describe(':terminal window', function()
       cool line 8                                       |
       cool line 9                                       |
       cool line 10                                      |
-                                      7,4           Bot |
+                                      7,4            Bot|
     ]])
   end)
 

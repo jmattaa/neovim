@@ -20,8 +20,8 @@
 #include "nvim/channel.h"
 #include "nvim/charset.h"
 #include "nvim/cmdexpand_defs.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
-#include "nvim/edit.h"
 #include "nvim/errors.h"
 #include "nvim/eval.h"
 #include "nvim/eval/encode.h"
@@ -44,6 +44,7 @@
 #include "nvim/globals.h"
 #include "nvim/hashtab.h"
 #include "nvim/highlight_group.h"
+#include "nvim/insert.h"
 #include "nvim/insexpand.h"
 #include "nvim/keycodes.h"
 #include "nvim/lib/queue_defs.h"
@@ -107,8 +108,6 @@ static const char e_expression_too_recursive_str[]
   = N_("E1169: Expression too recursive: %s");
 static const char e_dot_can_only_be_used_on_dictionary_str[]
   = N_("E1203: Dot can only be used on a dictionary: %s");
-static const char e_empty_function_name[]
-  = N_("E1192: Empty function name");
 static const char e_cannot_use_partial_here[]
   = N_("E1265: Cannot use a partial here");
 
@@ -142,6 +141,9 @@ typedef enum {
 static uint64_t last_timer_id = 1;
 static PMap(uint64_t) timers = MAP_INIT;
 
+/// v:event items saved by get_v_event(), latest first
+static save_v_event_T *saved_v_events = NULL;
+
 dict_T *get_v_event(save_v_event_T *sve)
 {
   dict_T *v_event = get_vim_var_dict(VV_EVENT);
@@ -150,7 +152,14 @@ dict_T *get_v_event(save_v_event_T *sve)
     // recursive use of v:event, save, make empty and restore later
     sve->sve_did_save = true;
     sve->sve_hashtab = v_event->dv_hashtab;
+    // A small hashtab uses the array inside the struct, use the copy.
+    if (sve->sve_hashtab.ht_array == v_event->dv_hashtab.ht_smallarray) {
+      sve->sve_hashtab.ht_array = sve->sve_hashtab.ht_smallarray;
+    }
     hash_init(&v_event->dv_hashtab);
+    // Remember the saved items for garbage collection.
+    sve->sve_next = saved_v_events;
+    saved_v_events = sve;
   } else {
     sve->sve_did_save = false;
   }
@@ -162,9 +171,27 @@ void restore_v_event(dict_T *v_event, save_v_event_T *sve)
   tv_dict_free_contents(v_event);
   if (sve->sve_did_save) {
     v_event->dv_hashtab = sve->sve_hashtab;
+    if (v_event->dv_hashtab.ht_array == sve->sve_hashtab.ht_smallarray) {
+      v_event->dv_hashtab.ht_array = v_event->dv_hashtab.ht_smallarray;
+    }
+    saved_v_events = sve->sve_next;
   } else {
     hash_init(&v_event->dv_hashtab);
   }
+}
+
+/// Mark the items of v:event that were saved for a nested autocommand.
+/// Returns true if setting references failed somehow.
+bool set_ref_in_saved_v_event(int64_t copyID)
+  FUNC_ATTR_WARN_UNUSED_RESULT
+{
+  save_v_event_T *sve;
+  bool abort = false;
+
+  for (sve = saved_v_events; sve != NULL && !abort; sve = sve->sve_next) {
+    abort = set_ref_in_ht(&sve->sve_hashtab, copyID, NULL);
+  }
+  return abort;
 }
 
 /// @return  "n1" divided by "n2", taking care of dividing by zero.
@@ -196,8 +223,11 @@ varnumber_T num_divide(varnumber_T n1, varnumber_T n2)
 varnumber_T num_modulus(varnumber_T n1, varnumber_T n2)
   FUNC_ATTR_CONST FUNC_ATTR_WARN_UNUSED_RESULT
 {
-  // Give an error when n2 is 0?
-  return (n2 == 0) ? 0 : (n1 % n2);
+  // VARNUMBER_MIN % -1 would cause an FPE, the result is always zero
+  if (n2 == 0 || n2 == -1) {
+    return 0;
+  }
+  return n1 % n2;
 }
 
 /// Initialize the global and v: variables.
@@ -709,6 +739,59 @@ void *call_func_retlist(const char *func, int argc, typval_T *argv)
   return rettv.vval.v_list;
 }
 
+/// Evaluate a number-valued "expr" option ('indentexpr'/'formatexpr') via its callback.
+///
+/// Copies the callback first (the option could be changed while evaluating it) and suppresses
+/// errors; evaluates in the sandbox when `use_sandbox`. `v:` context, `current_sctx` and any
+/// textlock are the caller's responsibility.
+///
+/// @return  The number result, or -1 on failure.
+int eval_expr_option_number(Callback *cb, bool use_sandbox)
+{
+  Callback copy;
+  callback_copy(&copy, cb);
+  if (use_sandbox) {
+    sandbox++;
+  }
+  emsg_off++;
+  typval_T tv;
+  typval_T argv[1];
+  int retval = -1;
+  if (callback_call(&copy, 0, argv, &tv)) {
+    retval = (int)tv_get_number_chk(&tv, NULL);
+    tv_clear(&tv);
+  }
+  emsg_off--;
+  if (use_sandbox) {
+    sandbox--;
+  }
+  callback_free(&copy);
+  return retval;
+}
+
+/// Evaluate a "expr" option ('foldtext'/'includeexpr') via its callback, under |textlock| and an
+/// isolated funccal stack; evaluates in the |sandbox| when `use_sandbox`. The caller sets up `v:`
+/// context and interprets `*ret_tv` (which it must clear on success).
+///
+/// @return  Whether the callback was called (result in `*ret_tv`).
+bool eval_expr_option_tv(Callback *cb, bool use_sandbox, typval_T *ret_tv)
+{
+  funccal_entry_T funccal_entry;
+  save_funccal(&funccal_entry);
+  if (use_sandbox) {
+    sandbox++;
+  }
+  textlock++;
+  typval_T argv[1];
+  bool ok = callback_call(cb, 0, argv, ret_tv);
+  textlock--;
+  if (use_sandbox) {
+    sandbox--;
+  }
+  restore_funccal();
+  return ok;
+}
+
 /// Evaluate 'foldexpr'.  Returns the foldlevel, and any character preceding
 /// it in "*cp".  Doesn't give error messages.
 int eval_foldexpr(win_T *wp, int *cp)
@@ -716,7 +799,7 @@ int eval_foldexpr(win_T *wp, int *cp)
   const sctx_T saved_sctx = current_sctx;
   const bool use_sandbox = was_set_insecurely(wp, kOptFoldexpr, OPT_LOCAL);
 
-  char *arg = skipwhite(wp->w_p_fde);
+  // 'foldexpr' (string) evaluates in the script where it was set; current line is v:lnum.
   current_sctx = wp->w_p_script_ctx[kWinOptFoldexpr];
 
   emsg_off++;
@@ -727,10 +810,9 @@ int eval_foldexpr(win_T *wp, int *cp)
   *cp = NUL;
 
   typval_T tv;
+  typval_T argv[1];  // Unused: func 'foldexpr' takes no args (v:lnum legacy).
   varnumber_T retval;
-  // Evaluate the expression.  If the expression is "FuncName()" call the
-  // function directly.
-  if (eval0_simple_funccal(arg, &tv, NULL, &EVALARG_EVALUATE) == FAIL) {
+  if (!callback_call(&wp->w_p_fde, 0, argv, &tv)) {
     retval = 0;
   } else {
     // If the result is a number, just return the number.
@@ -755,7 +837,6 @@ int eval_foldexpr(win_T *wp, int *cp)
     sandbox--;
   }
   textlock--;
-  clear_evalarg(&EVALARG_EVALUATE, NULL);
   current_sctx = saved_sctx;
 
   return (int)retval;
@@ -765,18 +846,9 @@ int eval_foldexpr(win_T *wp, int *cp)
 Object eval_foldtext(win_T *wp)
 {
   const bool use_sandbox = was_set_insecurely(wp, kOptFoldtext, OPT_LOCAL);
-  char *arg = wp->w_p_fdt;
-  funccal_entry_T funccal_entry;
-
-  save_funccal(&funccal_entry);
-  if (use_sandbox) {
-    sandbox++;
-  }
-  textlock++;
-
   typval_T tv;
   Object retval;
-  if (eval0_simple_funccal(arg, &tv, NULL, &EVALARG_EVALUATE) == FAIL) {
+  if (!eval_expr_option_tv(&wp->w_p_fdt, use_sandbox, &tv)) {
     retval = STRING_OBJ(NULL_STRING);
   } else {
     if (tv.v_type == VAR_LIST) {
@@ -786,14 +858,6 @@ Object eval_foldtext(win_T *wp)
     }
     tv_clear(&tv);
   }
-  clear_evalarg(&EVALARG_EVALUATE, NULL);
-
-  if (use_sandbox) {
-    sandbox--;
-  }
-  textlock--;
-  restore_funccal();
-
   return retval;
 }
 
@@ -2124,34 +2188,10 @@ static int eval3(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   return OK;
 }
 
-/// Handle third level expression:
-///      var1 == var2
-///      var1 =~ var2
-///      var1 != var2
-///      var1 !~ var2
-///      var1 > var2
-///      var1 >= var2
-///      var1 < var2
-///      var1 <= var2
-///      var1 is var2
-///      var1 isnot var2
-///
-/// "arg" must point to the first non-white of the expression.
-/// "arg" is advanced to the next non-white after the recognized expression.
-///
-/// @return  OK or FAIL.
-static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
+static exprtype_T get_compare_type(const char *p, int *len)
 {
-  typval_T var2;
   exprtype_T type = EXPR_UNKNOWN;
-  int len = 2;
 
-  // Get the first variable.
-  if (eval5(arg, rettv, evalarg) == FAIL) {
-    return FAIL;
-  }
-
-  char *p = *arg;
   switch (p[0]) {
   case '=':
     if (p[1] == '=') {
@@ -2170,7 +2210,7 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case '>':
     if (p[1] != '=') {
       type = EXPR_GREATER;
-      len = 1;
+      *len = 1;
     } else {
       type = EXPR_GEQUAL;
     }
@@ -2178,7 +2218,7 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case '<':
     if (p[1] != '=') {
       type = EXPR_SMALLER;
-      len = 1;
+      *len = 1;
     } else {
       type = EXPR_SEQUAL;
     }
@@ -2186,17 +2226,48 @@ static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
   case 'i':
     if (p[1] == 's') {
       if (p[2] == 'n' && p[3] == 'o' && p[4] == 't') {
-        len = 5;
+        *len = 5;
       }
-      if (!isalnum((uint8_t)p[len]) && p[len] != '_') {
-        type = len == 2 ? EXPR_IS : EXPR_ISNOT;
+      int i = (uint8_t)p[*len];
+      if (!isalnum(i) && i != '_') {
+        type = *len == 2 ? EXPR_IS : EXPR_ISNOT;
       }
     }
     break;
   }
+  return type;
+}
+
+/// Handle third level expression:
+///      var1 == var2
+///      var1 =~ var2
+///      var1 != var2
+///      var1 !~ var2
+///      var1 > var2
+///      var1 >= var2
+///      var1 < var2
+///      var1 <= var2
+///      var1 is var2
+///      var1 isnot var2
+///
+/// "arg" must point to the first non-white of the expression.
+/// "arg" is advanced to the next non-white after the recognized expression.
+///
+/// @return  OK or FAIL.
+static int eval4(char **arg, typval_T *rettv, evalarg_T *const evalarg)
+{
+  // Get the first variable.
+  if (eval5(arg, rettv, evalarg) == FAIL) {
+    return FAIL;
+  }
+
+  char *p = *arg;
+  int len = 2;
+  exprtype_T type = get_compare_type(p, &len);
 
   // If there is a comparative operator, use it.
   if (type != EXPR_UNKNOWN) {
+    typval_T var2;
     bool ic;
     // extra question mark appended: ignore case
     if (p[len] == '?') {
@@ -2622,10 +2693,10 @@ static int eval7(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool wan
   }
   const char *end_leader = *arg;
 
-  // Limit recursion to 1000 levels.  At least at 10000 we run out of stack
-  // and crash.  With MSVC the stack is smaller.
+  // Limit recursion to 1000 levels.  At least at 10000 we run out of stack and crash.
+  // On MS-Windows the stack is smaller (1 Mbyte with MSVC, 2 Mbyte with MinGW).
   if (recurse ==
-#ifdef _MSC_VER
+#ifdef MSWIN
       300
 #else
       1000
@@ -2720,7 +2791,12 @@ static int eval7(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool wan
     if (**arg == ')') {
       (*arg)++;
     } else if (ret == OK) {
-      emsg(_("E110: Missing ')'"));
+      // Show where the expression stopped, unless at the end.
+      if (**arg == NUL) {
+        emsg(_(e_missing_closing_paren));
+      } else {
+        semsg(_(e_missing_closing_paren_str), *arg);
+      }
       tv_clear(rettv);
       ret = FAIL;
     }
@@ -2750,7 +2826,7 @@ static int eval7(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool wan
         *arg = skipwhite(*arg);
         ret = eval_func(arg, evalarg, s, len, rettv, flags, NULL);
       } else if (evaluate) {
-        // get value of variable
+        // get the value of a variable
         ret = eval_variable(s, len, rettv, NULL, true, false);
       } else {
         // skip the name
@@ -3404,10 +3480,11 @@ int eval_option(const char **const arg, typval_T *const rettv, const bool evalua
 
     ret = FAIL;
   } else if (rettv != NULL) {
-    OptVal value = is_tty_opt ? get_tty_option(*arg) : get_option_value(opt_idx, opt_flags);
-    assert(value.type != kOptValTypeNil);
+    Object value = is_tty_opt ? get_tty_option(*arg) : get_option_value(opt_idx, opt_flags);
+    assert(value.type != kObjectTypeNil);
 
-    *rettv = optval_as_tv(value, true);
+    *rettv = opt_to_tv(value, true);
+    optval_free(value);
   } else if (working && !is_tty_opt && is_option_hidden(opt_idx)) {
     ret = FAIL;
   }
@@ -3957,14 +4034,14 @@ bool func_equal(typval_T *tv1, typval_T *tv2, bool ic)
 ///
 /// Used for traversing nested structures e.g. when serializing them or garbage
 /// collecting.
-int get_copyID(void)
+int64_t get_copyID(void)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   // CopyID for recursively traversing lists and dicts
   //
   // This value is needed to avoid endless recursiveness. Last bit is used for
   // previous_funccal and normally ignored when comparing.
-  static int current_copyID = 0;
+  static int64_t current_copyID = 0;
   current_copyID += COPYID_INC;
   return current_copyID;
 }
@@ -4023,7 +4100,7 @@ bool garbage_collect(bool testing)
 
   // We advance by two (COPYID_INC) because we add one for items referenced
   // through previous_funccal.
-  const int copyID = get_copyID();
+  const int64_t copyID = get_copyID();
 
   // 1. Go through all accessible variables and mark all lists and dicts
   // with copyID.
@@ -4043,11 +4120,11 @@ bool garbage_collect(bool testing)
     // buffer callback functions
     ABORTING(set_ref_in_callback)(&buf->b_prompt_callback, copyID, NULL, NULL);
     ABORTING(set_ref_in_callback)(&buf->b_prompt_interrupt, copyID, NULL, NULL);
-    ABORTING(set_ref_in_callback)(&buf->b_cfu_cb, copyID, NULL, NULL);
-    ABORTING(set_ref_in_callback)(&buf->b_ofu_cb, copyID, NULL, NULL);
-    ABORTING(set_ref_in_callback)(&buf->b_tsrfu_cb, copyID, NULL, NULL);
-    ABORTING(set_ref_in_callback)(&buf->b_tfu_cb, copyID, NULL, NULL);
-    ABORTING(set_ref_in_callback)(&buf->b_ffu_cb, copyID, NULL, NULL);
+    ABORTING(set_ref_in_callback)(&buf->b_p_cfu, copyID, NULL, NULL);
+    ABORTING(set_ref_in_callback)(&buf->b_p_ofu, copyID, NULL, NULL);
+    ABORTING(set_ref_in_callback)(&buf->b_p_tsrfu, copyID, NULL, NULL);
+    ABORTING(set_ref_in_callback)(&buf->b_p_tfu, copyID, NULL, NULL);
+    ABORTING(set_ref_in_callback)(&buf->b_p_ffu, copyID, NULL, NULL);
     if (!abort && buf->b_p_cpt_cb != NULL) {
       ABORTING(set_ref_in_cpt_callbacks)(buf->b_p_cpt_cb, buf->b_p_cpt_count, copyID);
     }
@@ -4070,9 +4147,9 @@ bool garbage_collect(bool testing)
     ABORTING(set_ref_in_item)(&wp->w_winvar.di_tv, copyID, NULL, NULL);
   }
   // window-local variables in autocmd windows
-  for (int i = 0; i < AUCMD_WIN_COUNT; i++) {
-    if (aucmd_win[i].auc_win != NULL) {
-      ABORTING(set_ref_in_item)(&aucmd_win[i].auc_win->w_winvar.di_tv, copyID, NULL, NULL);
+  for (int i = 0; i < CTX_WIN_COUNT; i++) {
+    if (ctx_win[i].cw_win != NULL) {
+      ABORTING(set_ref_in_item)(&ctx_win[i].cw_win->w_winvar.di_tv, copyID, NULL, NULL);
     }
   }
 
@@ -4135,6 +4212,9 @@ bool garbage_collect(bool testing)
   // v: vars
   ABORTING(garbage_collect_vimvars)(copyID);
 
+  // v:event items saved for a nested autocommand
+  ABORTING(set_ref_in_saved_v_event)(copyID);
+
   ABORTING(set_ref_in_quickfix)(copyID);
 
   bool did_free = false;
@@ -4159,7 +4239,7 @@ bool garbage_collect(bool testing)
 /// @param copyID  Free lists/dictionaries that don't have this ID.
 ///
 /// @return  true, if something was freed.
-static int free_unref_items(int copyID)
+static int free_unref_items(int64_t copyID)
 {
   bool did_free = false;
 
@@ -4228,7 +4308,7 @@ static int free_unref_items(int copyID)
 /// @param list_stack    Used to add lists to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_ht(hashtab_T *ht, int copyID, list_stack_T **list_stack)
+bool set_ref_in_ht(hashtab_T *ht, int64_t copyID, list_stack_T **list_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4266,7 +4346,7 @@ bool set_ref_in_ht(hashtab_T *ht, int copyID, list_stack_T **list_stack)
 /// @param ht_stack      Used to add hashtabs to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_list_items(list_T *l, int copyID, ht_stack_T **ht_stack)
+bool set_ref_in_list_items(list_T *l, int64_t copyID, ht_stack_T **ht_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4301,7 +4381,7 @@ bool set_ref_in_list_items(list_T *l, int copyID, ht_stack_T **ht_stack)
 
 /// Mark the dict "dd" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_dict(dict_T *dd, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_dict(dict_T *dd, int64_t copyID, ht_stack_T **ht_stack,
                                  list_stack_T **list_stack)
 {
   if (dd == NULL || dd->dv_copyID == copyID) {
@@ -4331,7 +4411,7 @@ static bool set_ref_in_item_dict(dict_T *dd, int copyID, ht_stack_T **ht_stack,
 
 /// Mark the list "ll" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_list(list_T *ll, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_list(list_T *ll, int64_t copyID, ht_stack_T **ht_stack,
                                  list_stack_T **list_stack)
 {
   if (ll == NULL || ll->lv_copyID == copyID) {
@@ -4354,7 +4434,7 @@ static bool set_ref_in_item_list(list_T *ll, int copyID, ht_stack_T **ht_stack,
 
 /// Mark the partial "pt" with "copyID".
 /// Also see set_ref_in_item().
-static bool set_ref_in_item_partial(partial_T *pt, int copyID, ht_stack_T **ht_stack,
+static bool set_ref_in_item_partial(partial_T *pt, int64_t copyID, ht_stack_T **ht_stack,
                                     list_stack_T **list_stack)
 {
   if (pt == NULL || pt->pt_copyID == copyID) {
@@ -4389,7 +4469,7 @@ static bool set_ref_in_item_partial(partial_T *pt, int copyID, ht_stack_T **ht_s
 /// @param list_stack    Used to add lists to be marked. Can be NULL.
 ///
 /// @returns             true if setting references failed somehow.
-bool set_ref_in_item(typval_T *tv, int copyID, ht_stack_T **ht_stack, list_stack_T **list_stack)
+bool set_ref_in_item(typval_T *tv, int64_t copyID, ht_stack_T **ht_stack, list_stack_T **list_stack)
   FUNC_ATTR_WARN_UNUSED_RESULT
 {
   bool abort = false;
@@ -4448,18 +4528,28 @@ static int eval_dict(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool
   char *key = NULL;
   char *curly_expr = skipwhite(*arg + 1);
   char buf[NUMBUFLEN];
+  static int curly_expr_check_depth = 0;
+  bool in_curly_expr_check = curly_expr_check_depth > 0;
 
   // First check if it's not a curly-braces expression: {expr}.
   // Must do this without evaluating, otherwise a function may be called
   // twice.  Unfortunately this means we need to call eval1() twice for the
   // first item.
+  // When this is already a recursive check, do not parse a failed check.
+  // The outer check will report the error.
   // "{}" is an empty Dictionary.
   // "#{abc}" is never a curly-braces expression.
-  if (*curly_expr != '}'
-      && !literal
-      && eval1(&curly_expr, &tv, NULL) == OK
-      && *skipwhite(curly_expr) == '}') {
-    return NOTDONE;
+  if (*curly_expr != '}' && !literal) {
+    curly_expr_check_depth++;
+    int curly_result = eval1(&curly_expr, &tv, NULL);
+    curly_expr_check_depth--;
+
+    if (curly_result == FAIL && in_curly_expr_check) {
+      return FAIL;
+    }
+    if (curly_result == OK && *skipwhite(curly_expr) == '}') {
+      return NOTDONE;
+    }
   }
 
   dict_T *d = NULL;
@@ -4508,7 +4598,10 @@ static int eval_dict(char **arg, typval_T *rettv, evalarg_T *const evalarg, bool
       item->di_tv = tv;
       item->di_tv.v_lock = VAR_UNLOCKED;
       if (tv_dict_add(d, item) == FAIL) {
+        // also frees the value
         tv_dict_item_free(item);
+        tv_clear(&tvkey);
+        goto failret;
       }
     }
     tv_clear(&tvkey);
@@ -4889,6 +4982,10 @@ bool callback_call(Callback *const callback, const int argcount_in, typval_T *co
                    typval_T *const rettv)
   FUNC_ATTR_NONNULL_ALL
 {
+  // Initialize rettv so that it is safe for caller to invoke tv_clear(rettv)
+  // even when callback_call() returns false.
+  rettv->v_type = VAR_UNKNOWN;
+
   if (callback_depth > p_mfd) {
     emsg(_(e_command_too_recursive));
     return false;
@@ -4896,8 +4993,6 @@ bool callback_call(Callback *const callback, const int argcount_in, typval_T *co
 
   partial_T *partial;
   char *name;
-  Array args = ARRAY_DICT_INIT;
-  Object rv;
   switch (callback->type) {
   case kCallbackFuncref:
     name = callback->data.funcref;
@@ -4919,9 +5014,37 @@ bool callback_call(Callback *const callback, const int argcount_in, typval_T *co
     name = partial_name(partial);
     break;
 
-  case kCallbackLua:
-    rv = nlua_call_ref(callback->data.luaref, NULL, args, kRetNilBool, NULL, NULL);
-    return LUARET_TRUTHY(rv);
+  case kCallbackLua: {
+    // Call the Lua function with the given args and return its result via rettv.
+    Arena arena = ARENA_EMPTY;
+    Array luaargs = arena_array(&arena, (size_t)argcount_in);
+    for (int i = 0; i < argcount_in; i++) {
+      ADD_C(luaargs, vim_to_object(&argvars_in[i], &arena, false));
+    }
+    Error err = ERROR_INIT;
+    callback_depth++;
+    Object result = nlua_call_ref(callback->data.luaref, NULL, luaargs, kRetObject, &arena, &err);
+    callback_depth--;
+    const bool ok = !ERROR_SET(&err);
+    if (!ok) {
+      semsg_multiline("emsg", "E5108: %s", err.msg);
+      api_clear_error(&err);
+    } else {
+      object_to_vim(result, rettv, NULL);
+    }
+    arena_mem_free(arena_finish(&arena));
+    return ok;
+  }
+
+  case kCallbackExpr: {
+    // Evaluate Vimscript expression ("expr" options).
+    // Optimization: If the expression is "FuncName()" call the function directly.
+    callback_depth++;
+    int r = eval0_simple_funccal(skipwhite(callback->data.expr), rettv, NULL, &EVALARG_EVALUATE);
+    callback_depth--;
+    clear_evalarg(&EVALARG_EVALUATE, NULL);
+    return r == OK;
+  }
 
   case kCallbackNone:
     return false;
@@ -4940,29 +5063,30 @@ bool callback_call(Callback *const callback, const int argcount_in, typval_T *co
   return ret;
 }
 
-bool set_ref_in_callback(Callback *callback, int copyID, ht_stack_T **ht_stack,
+bool set_ref_in_callback(Callback *callback, int64_t copyID, ht_stack_T **ht_stack,
                          list_stack_T **list_stack)
 {
   typval_T tv;
   switch (callback->type) {
+  case kCallbackExpr:
   case kCallbackFuncref:
   case kCallbackNone:
+    break;
+
+  case kCallbackLua:
+    // LuaRef is owned by the Lua registry, not traced by Vimscript's mark-sweep; nothing to mark.
     break;
 
   case kCallbackPartial:
     tv.v_type = VAR_PARTIAL;
     tv.vval.v_partial = callback->data.partial;
     return set_ref_in_item(&tv, copyID, ht_stack, list_stack);
-    break;
-
-  case kCallbackLua:
-    abort();
   }
   return false;
 }
 
-static bool set_ref_in_callback_reader(CallbackReader *reader, int copyID, ht_stack_T **ht_stack,
-                                       list_stack_T **list_stack)
+static bool set_ref_in_callback_reader(CallbackReader *reader, int64_t copyID,
+                                       ht_stack_T **ht_stack, list_stack_T **list_stack)
 {
   if (set_ref_in_callback(&reader->cb, copyID, ht_stack, list_stack)) {
     return true;
@@ -5021,7 +5145,6 @@ void timer_due_cb(TimeWatcher *tw, void *data)
   timer_T *timer = (timer_T *)data;
   int save_did_emsg = did_emsg;
   const int called_emsg_before = called_emsg;
-  const bool save_ex_pressedreturn = get_pressedreturn();
 
   if (timer->stopped || timer->paused) {
     return;
@@ -5048,7 +5171,6 @@ void timer_due_cb(TimeWatcher *tw, void *data)
     }
   }
   did_emsg = save_did_emsg;
-  set_pressedreturn(save_ex_pressedreturn);
 
   if (timer->emsg_count >= 3) {
     timer_stop(timer);
@@ -5367,8 +5489,8 @@ pos_T *var2fpos(const typval_T *const tv, const bool dollar_lnum, int *const ret
     pos = wp->w_cursor;
   } else if (name[0] == 'v' && name[1] == NUL) {
     // Visual start
-    if (VIsual_active && wp == curwin) {
-      pos = VIsual;
+    if (Visual.active && wp == curwin) {
+      pos = Visual.start;
     } else {
       pos = wp->w_cursor;
     }
@@ -5393,13 +5515,11 @@ pos_T *var2fpos(const typval_T *const tv, const bool dollar_lnum, int *const ret
   pos.coladd = 0;
 
   if (name[0] == 'w' && dollar_lnum) {
-    // the "w_valid" flags are not reset when moving the cursor, but they
-    // do matter for update_topline() and validate_botline_win().
-    check_cursor_moved(wp);
-
+    // The "w_valid" flags are not reset when moving the cursor, so update
+    // the view before reading either endpoint.
+    update_topline(wp);
     pos.col = 0;
     if (name[1] == '0') {               // "w0": first visible line
-      update_topline(wp);
       // In silent Ex mode topline is zero, but that's not a valid line
       // number; use one instead.
       pos.lnum = wp->w_topline > 0 ? wp->w_topline : 1;
@@ -5507,15 +5627,9 @@ int list2fpos(typval_T *arg, pos_T *posp, int *fnump, colnr_T *curswantp, bool c
 /// @return  0 for error.
 int get_env_len(const char **arg)
 {
-  const char *p;
-  for (p = *arg; vim_isIDc((uint8_t)(*p)); p++) {}
-  if (p == *arg) {  // No name found.
-    return 0;
-  }
-
-  int len = (int)(p - *arg);
-  *arg = p;
-  return len;
+  const size_t len = env_name_len(*arg);
+  *arg += len;
+  return (int)len;
 }
 
 /// Get the length of the name of a function or internal variable.
@@ -6015,8 +6129,10 @@ void set_selfdict(typval_T *const rettv, dict_T *const selfdict)
 {
   // Don't do this when "dict.Func" is already a partial that was bound
   // explicitly (pt_auto is false).
-  if (rettv->v_type == VAR_PARTIAL && !rettv->vval.v_partial->pt_auto
-      && rettv->vval.v_partial->pt_dict != NULL) {
+  if (rettv->v_type == VAR_PARTIAL
+      && (rettv->vval.v_partial == NULL
+          || (!rettv->vval.v_partial->pt_auto
+              && rettv->vval.v_partial->pt_dict != NULL))) {
     return;
   }
   make_partial(selfdict, rettv);
@@ -6039,7 +6155,7 @@ void set_selfdict(typval_T *const rettv, dict_T *const selfdict)
 ///                     will emit a copy with (`copy[0] is copy[1]`) like in the
 ///                     original list. Not used when deep is false.
 int var_item_copy(const vimconv_T *const conv, typval_T *const from, typval_T *const to,
-                  const bool deep, const int copyID)
+                  const bool deep, const int64_t copyID)
   FUNC_ATTR_NONNULL_ARG(2, 3)
 {
   static int recurse = 0;
@@ -6460,7 +6576,7 @@ char *do_string_sub(char *str, size_t len, char *pat, char *sub, typval_T *expr,
     // If it's still empty it was changed and restored, need to restore in
     // the complicated way.
     if (*p_cpo == NUL) {
-      set_option_value_give_err(kOptCpoptions, CSTR_AS_OPTVAL(save_cpo), 0);
+      set_option_value_give_err(kOptCpoptions, CSTR_AS_OBJ(save_cpo), 0);
     }
     free_string_option(save_cpo);
   }
@@ -6687,101 +6803,6 @@ char *prompt_get_input(buf_T *buf)
     xfree(half_text);
   }
   return full_text;
-}
-
-/// Trim lines above the prompt to enforce 'scrollback' limit
-void prompt_trim_scrollback(buf_T *buf)
-{
-  if (buf->b_p_scbk <= 0) {
-    return;
-  }
-
-  linenr_T prompt_line = buf->b_prompt_start.mark.lnum;
-  linenr_T above_prompt = prompt_line - 1;
-  if (above_prompt <= (linenr_T)buf->b_p_scbk) {
-    return;
-  }
-
-  linenr_T to_delete = above_prompt - (linenr_T)buf->b_p_scbk;
-  for (linenr_T i = 0; i < to_delete; i++) {
-    ml_delete_buf(buf, 1, false);
-  }
-  mark_adjust_buf(buf, 1, to_delete, MAXLNUM, -to_delete, true,
-                  kMarkAdjustNormal, kExtmarkUndo);
-  deleted_lines_buf(buf, 1, to_delete);
-
-  FOR_ALL_TAB_WINDOWS(tp, wp) {
-    if (wp->w_buffer == buf) {
-      wp->w_cursor.lnum = wp->w_cursor.lnum <= to_delete
-                          ? 1
-                          : wp->w_cursor.lnum - to_delete;
-      if (wp->w_cursor.lnum > wp->w_buffer->b_ml.ml_line_count) {
-        wp->w_cursor.lnum = wp->w_buffer->b_ml.ml_line_count;
-      }
-    }
-  }
-  check_cursor_col(curwin);
-}
-
-/// Invokes the user-defined callback defined for the current prompt-buffer.
-void prompt_invoke_callback(void)
-{
-  typval_T rettv;
-  typval_T argv[2];
-  linenr_T lnum = curbuf->b_ml.ml_line_count;
-
-  char *user_input = prompt_get_input(curbuf);
-
-  if (!user_input) {
-    return;
-  }
-
-  // Add a new line for the prompt before invoking the callback, so that
-  // text can always be inserted above the last line.
-  ml_append(lnum, "", 0, false);
-  appended_lines_mark(lnum, 1);
-  curwin->w_cursor.lnum = lnum + 1;
-  curwin->w_cursor.col = 0;
-  curbuf->b_prompt_start.mark.lnum = lnum + 1;
-
-  if (curbuf->b_prompt_callback.type == kCallbackNone) {
-    xfree(user_input);
-    goto theend;
-  }
-
-  argv[0].v_type = VAR_STRING;
-  argv[0].vval.v_string = user_input;
-  argv[1].v_type = VAR_UNKNOWN;
-
-  callback_call(&curbuf->b_prompt_callback, 1, argv, &rettv);
-  tv_clear(&argv[0]);
-  tv_clear(&rettv);
-
-theend:
-  // clear undo history on submit
-  u_clearallandblockfree(curbuf);
-
-  curbuf->b_prompt_start.mark.lnum = curbuf->b_ml.ml_line_count;
-  curbuf->b_prompt_append_new_line = true;
-
-  prompt_trim_scrollback(curbuf);
-}
-
-/// @return  true when the interrupt callback was invoked.
-bool invoke_prompt_interrupt(void)
-{
-  typval_T rettv;
-  typval_T argv[1];
-
-  if (curbuf->b_prompt_interrupt.type == kCallbackNone) {
-    return false;
-  }
-  argv[0].v_type = VAR_UNKNOWN;
-
-  got_int = false;  // don't skip executing commands
-  int ret = callback_call(&curbuf->b_prompt_interrupt, 0, argv, &rettv);
-  tv_clear(&rettv);
-  return ret != FAIL;
 }
 
 /// Compare "typ1" and "typ2".  Put the result in "typ1".

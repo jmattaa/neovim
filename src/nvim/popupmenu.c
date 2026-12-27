@@ -27,7 +27,6 @@
 #include "nvim/fuzzy.h"
 #include "nvim/garray.h"
 #include "nvim/garray_defs.h"
-#include "nvim/getchar.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/grid.h"
@@ -35,6 +34,7 @@
 #include "nvim/highlight.h"
 #include "nvim/highlight_defs.h"
 #include "nvim/highlight_group.h"
+#include "nvim/input.h"
 #include "nvim/insexpand.h"
 #include "nvim/keycodes.h"
 #include "nvim/mbyte.h"
@@ -99,19 +99,19 @@ static void pum_compute_size(void)
   pum_extra_width = 0;
   for (int i = 0; i < pum_size; i++) {
     if (pum_array[i].pum_text != NULL) {
-      int w = vim_strsize(pum_array[i].pum_text);
+      int w = mb_string2cells(pum_array[i].pum_text);
       if (pum_base_width < w) {
         pum_base_width = w;
       }
     }
     if (pum_array[i].pum_kind != NULL) {
-      int w = vim_strsize(pum_array[i].pum_kind) + 1;
+      int w = mb_string2cells(pum_array[i].pum_kind) + 1;
       if (pum_kind_width < w) {
         pum_kind_width = w;
       }
     }
     if (pum_array[i].pum_extra != NULL) {
-      int w = vim_strsize(pum_array[i].pum_extra) + 1;
+      int w = mb_string2cells(pum_array[i].pum_extra) + 1;
       if (pum_extra_width < w) {
         pum_extra_width = w;
       }
@@ -331,10 +331,20 @@ void pum_display(pumitem_T *array, int size, int selected, bool array_changed, i
     } else {
       // anchor position: the start of the completed word
       pum_win_row = curwin->w_wrow;
+      int wcol = curwin->w_wcol;
+      // w_wcol does not account for text concealed before the cursor;
+      // shift by the offset win_line() recorded for the cursor line so the
+      // menu lines up with the visible text.
+      if (curwin->w_p_cole > 0 && conceal_cursor_line(curwin)) {
+        wcol -= curwin->w_wcol_conceal_off;
+        if (wcol < 0) {
+          wcol = 0;
+        }
+      }
       if (pum_rl) {
-        cursor_col = curwin->w_view_width - curwin->w_wcol - 1;
+        cursor_col = curwin->w_view_width - wcol - 1;
       } else {
-        cursor_col = curwin->w_wcol;
+        cursor_col = wcol;
       }
     }
 
@@ -443,7 +453,7 @@ static int *pum_compute_text_attrs(char *text, hlf_T hlf, int user_hlattr)
     return NULL;
   }
 
-  int *attrs = xmalloc(sizeof(int) * (size_t)vim_strsize(text));
+  int *attrs = xmalloc(sizeof(int) * (size_t)mb_string2cells(text));
   bool in_fuzzy = (State & MODE_CMDLINE) ? cmdline_compl_is_fuzzy()
                                          : (get_cot_flags() & kOptCotFlagFuzzy) != 0;
   size_t leader_len = strlen(leader);
@@ -666,17 +676,12 @@ void pum_redraw(void)
     grid_invalidate(&pum_grid);
   }
   if (ui_has(kUIMultigrid)) {
-    const char *anchor = pum_above ? "SW" : "NW";
-    int row_off = pum_above ? -pum_height : 0;
-    ui_call_win_float_pos(pum_grid.handle, -1, cstr_as_string(anchor), pum_anchor_grid,
-                          pum_row - row_off - pum_win_row_offset, pum_left_col - pum_win_col_offset,
-                          false, pum_grid.zindex, (int)pum_grid.comp_index, pum_grid.comp_row,
-                          pum_grid.comp_col);
+    pum_pos_ui_flush(true);
   }
 
   int scroll_range = pum_size - pum_height;
   if (fconfig.border) {
-    grid_draw_border(&pum_grid, &fconfig, NULL, 0, NULL);
+    grid_draw_border(&pum_grid, &fconfig, NULL, 0, NULL, 0);
     if (!fconfig.shadow) {
       row++;
       col_off++;
@@ -774,7 +779,7 @@ void pum_redraw(void)
           if (pum_rl) {
             char *rt = reverse_text(st);
             char *rt_start = rt;
-            int cells = (int)mb_string2cells(rt);
+            int cells = mb_string2cells(rt);
             int pad = next_isempty ? 0 : 2;
             if (width_limit - totwidth < cells + pad) {
               need_fcs_trunc = true;
@@ -805,7 +810,7 @@ void pum_redraw(void)
             xfree(st);
             grid_col -= width;
           } else {
-            int cells = (int)mb_string2cells(st);
+            int cells = mb_string2cells(st);
             int pad = next_isempty ? 0 : 2;
             if (width_limit - totwidth < cells + pad) {
               need_fcs_trunc = true;
@@ -931,7 +936,6 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
 {
   Error err = ERROR_INIT;
   Arena arena = ARENA_EMPTY;
-  Array replacement = ARRAY_DICT_INIT;
   buf_T *buf = win->w_buffer;
   buf->b_p_ma = true;
 
@@ -951,7 +955,6 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
     int line_width = win_linetabsize(win, 0, curr, MAXCOL);
     win->w_p_wrap = save_wrap;
     *max_width = MAX(*max_width, line_width);
-    ADD(replacement, STRING_OBJ(cstr_to_string(curr)));
     (*lnum)++;
 
     if (next) {
@@ -961,14 +964,13 @@ static void pum_preview_set_text(win_T *win, char *info, linenr_T *lnum, int *ma
 
   int original_textlock = textlock;
   textlock = 0;
-  nvim_buf_set_lines(0, buf->handle, 0, -1, false, replacement, &arena, &err);
+  nvim_buf_set_lines(0, buf->handle, 0, -1, false, STRING_OBJ(cstr_as_string(info)), &arena, &err);
   textlock = original_textlock;
   if (ERROR_SET(&err)) {
     emsg(err.msg);
     api_clear_error(&err);
   }
   arena_mem_free(arena_finish(&arena));
-  api_free_array(replacement);
   buf->b_p_ma = false;
 }
 
@@ -1024,9 +1026,9 @@ win_T *pum_set_info(int selected, char *info)
   block_autocmds();
   RedrawingDisabled++;
   no_u_sync++;
-  win_T *wp = win_float_find_preview();
+  win_T *wp = win_float_find(kWinInfo);
   if (wp == NULL) {
-    wp = win_float_create_preview(false, true);
+    wp = win_float_special(false, true, kWinInfo);
     if (!wp) {
       return NULL;
     }
@@ -1073,7 +1075,7 @@ static bool pum_set_selected(int n, int repeat)
   // Close the floating preview window if 'selected' is -1, indicating a return to the original
   // state. It is also closed when the selected item has no corresponding info item.
   if (use_float && (pum_selected < 0 || pum_array[pum_selected].pum_info == NULL)) {
-    win_T *wp = win_float_find_preview();
+    win_T *wp = win_float_find(kWinInfo);
     if (wp) {
       wp->w_config.hide = true;
       win_config_float(wp, wp->w_config);
@@ -1118,7 +1120,7 @@ static bool pum_set_selected(int n, int repeat)
     pum_first = MIN(pum_first, pum_size - pum_height);
 
     // Show extra info in the preview window if there is something and
-    // 'completeopt' contains "preview".
+    // 'completeopt' contains "preview" or "popup".
     // Skip this when tried twice already.
     // Skip this also when there is not much room.
     // Skip this for command-window when 'completeopt' contains "preview".
@@ -1127,7 +1129,7 @@ static bool pum_set_selected(int n, int repeat)
         && (Rows > 10)
         && (repeat <= 1)
         && (cur_cot_flags & (kOptCotFlagPreview | kOptCotFlagPopup))
-        && !((cur_cot_flags & kOptCotFlagPreview) && cmdwin_type != 0)) {
+        && !((cur_cot_flags & kOptCotFlagPreview) && cmdwin_buf != NULL)) {
       win_T *curwin_save = curwin;
       tabpage_T *curtab_save = curtab;
 
@@ -1148,13 +1150,13 @@ static bool pum_set_selected(int n, int repeat)
       no_u_sync++;
 
       if (!use_float) {
-        resized = prepare_tagpreview(false);
+        resized = prepare_tagpreview(false, false);
       } else {
-        win_T *wp = win_float_find_preview();
+        win_T *wp = win_float_find(kWinInfo);
         if (wp) {
           win_enter(wp, false);
         } else {
-          wp = win_float_create_preview(true, true);
+          wp = win_float_special(true, true, kWinInfo);
           if (wp) {
             resized = true;
           }
@@ -1165,7 +1167,7 @@ static bool pum_set_selected(int n, int repeat)
       RedrawingDisabled--;
       g_do_tagpreview = 0;
 
-      if (curwin->w_p_pvw || curwin->w_float_is_info) {
+      if (curwin->w_p_pvw || curwin->w_kind == kWinInfo) {
         int res = OK;
         if (!resized
             && (curbuf->b_nwindows == 1)
@@ -1183,11 +1185,11 @@ static bool pum_set_selected(int n, int repeat)
           if (res == OK) {
             // Edit a new, empty buffer. Set options for a "wipeout"
             // buffer.
-            set_option_value_give_err(kOptSwapfile, BOOLEAN_OPTVAL(false), OPT_LOCAL);
-            set_option_value_give_err(kOptBuflisted, BOOLEAN_OPTVAL(false), OPT_LOCAL);
-            set_option_value_give_err(kOptBuftype, STATIC_CSTR_AS_OPTVAL("nofile"), OPT_LOCAL);
-            set_option_value_give_err(kOptBufhidden, STATIC_CSTR_AS_OPTVAL("wipe"), OPT_LOCAL);
-            set_option_value_give_err(kOptDiff, BOOLEAN_OPTVAL(false), OPT_LOCAL);
+            set_option_value_give_err(kOptSwapfile, BOOLEAN_OBJ(false), OPT_LOCAL);
+            set_option_value_give_err(kOptBuflisted, BOOLEAN_OBJ(false), OPT_LOCAL);
+            set_option_value_give_err(kOptBuftype, STATIC_CSTR_AS_OBJ("nofile"), OPT_LOCAL);
+            set_option_value_give_err(kOptBufhidden, STATIC_CSTR_AS_OBJ("wipe"), OPT_LOCAL);
+            set_option_value_give_err(kOptDiff, BOOLEAN_OBJ(false), OPT_LOCAL);
           }
         }
 
@@ -1317,10 +1319,7 @@ void pum_check_clear(void)
     }
     pum_is_drawn = false;
     pum_external = false;
-    win_T *wp = win_float_find_preview();
-    if (wp != NULL) {
-      win_close(wp, false, false);
-    }
+    win_float_close(kWinInfo);
   }
 }
 
@@ -1676,10 +1675,10 @@ void pum_make_popup(const char *path_name, int use_mouse_pos)
   }
 }
 
-void pum_ui_flush(void)
+void pum_pos_ui_flush(bool force)
 {
-  if (ui_has(kUIMultigrid) && pum_is_drawn && !pum_external && pum_grid.handle != 0
-      && pum_grid.pending_comp_index_update) {
+  if (force || (ui_has(kUIMultigrid) && pum_is_drawn && !pum_external
+                && pum_grid.handle != 0 && pum_grid.pending_comp_index_update)) {
     const char *anchor = pum_above ? "SW" : "NW";
     int row_off = pum_above ? -pum_height : 0;
     ui_call_win_float_pos(pum_grid.handle, -1, cstr_as_string(anchor), pum_anchor_grid,

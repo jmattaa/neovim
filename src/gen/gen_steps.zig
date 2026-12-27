@@ -41,6 +41,8 @@ pub fn nvim_gen_sources(
         _ = gen_header(b, gen_step, "options_enum.generated.h", gen_headers);
         _ = gen_header(b, gen_step, "options_map.generated.h", gen_headers);
         _ = gen_header(b, gen_step, "option_vars.generated.h", gen_headers);
+        _ = gen_header(b, gen_step, "options_chartab.generated.h", gen_headers);
+        _ = gen_header(b, gen_step, "options_keysets.generated.h", gen_headers);
         gen_step.addFileArg(b.path("src/nvim/options.lua"));
 
         const test_gen_step = b.step("wipopt", "debug one nlua0 (options)");
@@ -79,6 +81,7 @@ pub fn nvim_gen_sources(
             "loader",
             "text",
             "tty",
+            "uri",
         };
         for (names) |n| {
             gen_step.addFileArg(b.path(b.fmt("runtime/lua/vim/{s}.lua", .{n})));
@@ -87,7 +90,7 @@ pub fn nvim_gen_sources(
 
         // Dynamically add all Lua _core/ modules (like CMakeLists.txt does)
         const io = b.graph.io;
-        if (b.build_root.handle.openDir(io, "runtime/lua/vim/_core", .{ .iterate = true })) |core_dir_handle| {
+        if (b.root.openDir(io, "runtime/lua/vim/_core", .{ .iterate = true })) |core_dir_handle| {
             var core_dir = core_dir_handle;
             defer core_dir.close(io);
 

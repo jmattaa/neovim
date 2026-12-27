@@ -22,6 +22,7 @@
 #include "nvim/buffer_defs.h"
 #include "nvim/buffer_updates.h"
 #include "nvim/change.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
 #include "nvim/ex_cmds.h"
 #include "nvim/extmark.h"
@@ -39,6 +40,7 @@
 #include "nvim/move.h"
 #include "nvim/ops.h"
 #include "nvim/option_vars.h"
+#include "nvim/path.h"
 #include "nvim/pos_defs.h"
 #include "nvim/state_defs.h"
 #include "nvim/types_defs.h"
@@ -126,8 +128,8 @@ Integer nvim_buf_line_count(Buffer buf, Error *err)
 ///        Not for Lua callbacks.
 /// @param  opts  Optional parameters.
 ///             - on_bytes: Called on granular changes (compared to on_lines). Not called on buffer
-///               reload (`:checktime`, `:edit`, …), see `on_reload:`. Return a [lua-truthy] value
-///               to detach. Args:
+///               reload (`:checktime`, `:edit`, …), see `on_reload`. Returning [lua-truthy] deletes
+///               the callback. Args:
 ///               - the string "bytes"
 ///               - buffer id
 ///               - b:changedtick
@@ -147,11 +149,12 @@ Integer nvim_buf_line_count(Buffer buf, Error *err)
 ///               - the string "changedtick"
 ///               - buffer id
 ///               - b:changedtick
-///             - on_detach: Called on detach. Args:
+///             - on_detach: Called on detach, or when the buffer is unloaded or deleted. Not called
+///               when a callback returns [lua-truthy] to delete itself. Args:
 ///               - the string "detach"
 ///               - buffer id
 ///             - on_lines: Called on linewise changes. Not called on buffer reload (`:checktime`,
-///               `:edit`, …), see `on_reload:`. Return a [lua-truthy] value to detach. Args:
+///               `:edit`, …), see `on_reload`. Returning [lua-truthy] deletes the callback. Args:
 ///               - the string "lines"
 ///               - buffer id
 ///               - b:changedtick
@@ -258,7 +261,7 @@ Boolean nvim_buf_detach(uint64_t channel_id, Buffer buf, Error *err)
 /// @param end              Last line index, exclusive
 /// @param strict_indexing  Whether out-of-bounds should be an error.
 /// @param[out] err         Error details, if any
-/// @return Array of lines, or empty array for unloaded buffer.
+/// @return Lines, or empty array for unloaded buffer. |api-lines|
 ArrayOf(String) nvim_buf_get_lines(uint64_t channel_id,
                                    Buffer buf,
                                    Integer start,
@@ -307,7 +310,7 @@ ArrayOf(String) nvim_buf_get_lines(uint64_t channel_id,
 /// or delete the last line use start=-2 and end=-1.
 ///
 /// To insert lines at a given index, set `start` and `end` to the same index.
-/// To delete a range of lines, set `replacement` to an empty array.
+/// To delete a range of lines, set `lines` to an empty array.
 ///
 /// Out-of-bounds indices are clamped to the nearest valid value, unless
 /// `strict_indexing` is set.
@@ -319,13 +322,13 @@ ArrayOf(String) nvim_buf_get_lines(uint64_t channel_id,
 /// @param start            First line index
 /// @param end              Last line index, exclusive
 /// @param strict_indexing  Whether out-of-bounds should be an error.
-/// @param replacement      Array of lines to use as replacement
+/// @param lines            List of lines |api-lines|, or a multiline String |api-string|: `"a\nb\n"` => `{ "a", "b" }`.
 /// @param[out] err         Error details, if any
 void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer end,
-                        Boolean strict_indexing, ArrayOf(String) replacement, Arena *arena,
+                        Boolean strict_indexing, Union(String, ArrayOf(String)) lines, Arena *arena,
                         Error *err)
   FUNC_API_SINCE(1)
-  FUNC_API_TEXTLOCK_ALLOW_CMDWIN
+  FUNC_API_TEXTLOCK
 {
   buf_T *b = api_buf_ensure_loaded(buf, err);
 
@@ -345,22 +348,23 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
   });
 
   bool disallow_nl = (channel_id != VIML_INTERNAL_CALL);
-  if (!check_string_array(replacement, "replacement string", disallow_nl, err)) {
+  Array repl;
+  if (!api_object_to_lines(lines, "lines", disallow_nl, false, &repl, arena, err)) {
     return;
   }
 
-  size_t new_len = replacement.size;
+  size_t new_len = repl.size;
   size_t old_len = (size_t)(end - start);
   ptrdiff_t extra = 0;  // lines added to text, can be negative
-  char **lines = (new_len != 0) ? arena_alloc(arena, new_len * sizeof(char *), true) : NULL;
+  char **new_lines = (new_len != 0) ? arena_alloc(arena, new_len * sizeof(char *), true) : NULL;
 
   for (size_t i = 0; i < new_len; i++) {
-    const String l = replacement.items[i].data.string;
+    const String l = repl.items[i].data.string;
 
-    // Fill lines[i] with l's contents. Convert NULs to newlines as required by
+    // Fill new_lines[i] with l's contents. Convert NULs to newlines as required by
     // NL-used-for-NUL.
-    lines[i] = arena_memdupz(arena, l.data, l.size);
-    memchrsub(lines[i], NUL, NL, l.size);
+    new_lines[i] = arena_memdupz(arena, l.data, l.size);
+    memchrsub(new_lines[i], NUL, NL, l.size);
   }
 
   TRY_WRAP(err, {
@@ -403,12 +407,12 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
         goto end;
       });
 
-      if (ml_replace_buf(b, (linenr_T)lnum, lines[i], false, true) == FAIL) {
+      if (ml_replace_buf(b, (linenr_T)lnum, new_lines[i], false, true) == FAIL) {
         api_set_error(err, kErrorTypeException, "Failed to replace line");
         goto end;
       }
 
-      inserted_bytes += (bcount_t)strlen(lines[i]) + 1;
+      inserted_bytes += (bcount_t)strlen(new_lines[i]) + 1;
     }
 
     // Now we may need to insert the remaining new old_len
@@ -419,12 +423,12 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
         goto end;
       });
 
-      if (ml_append_buf(b, (linenr_T)lnum, lines[i], 0, false) == FAIL) {
+      if (ml_append_buf(b, (linenr_T)lnum, new_lines[i], 0, false) == FAIL) {
         api_set_error(err, kErrorTypeException, "Failed to insert line");
         goto end;
       }
 
-      inserted_bytes += (bcount_t)strlen(lines[i]) + 1;
+      inserted_bytes += (bcount_t)strlen(new_lines[i]) + 1;
 
       extra++;
     }
@@ -435,9 +439,9 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
     mark_adjust_buf(b, (linenr_T)start, (linenr_T)(end - 1), adjust, (linenr_T)extra,
                     true, kMarkAdjustApi, kExtmarkNOOP);
 
-    if (VIsual_active && b == curbuf && VIsual.lnum >= (linenr_T)start) {
-      if (VIsual.lnum >= (linenr_T)end) {
-        VIsual.lnum += (linenr_T)extra;
+    if (Visual.active && b == curbuf && Visual.start.lnum >= (linenr_T)start) {
+      if (Visual.start.lnum >= (linenr_T)end) {
+        Visual.start.lnum += (linenr_T)extra;
       }
       check_visual_pos();
     }
@@ -468,7 +472,7 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
 ///
 /// To insert text at a given `(row, column)` location, use `start_row = end_row
 /// = row` and `start_col = end_col = col`. To delete the text in a range, use
-/// `replacement = {}`.
+/// `text = {}`.
 ///
 /// @note Prefer |nvim_buf_set_lines()| (for performance) to add or delete entire lines.
 /// @note Prefer |nvim_paste()| or |nvim_put()| to insert (instead of replace) text at cursor.
@@ -479,18 +483,24 @@ void nvim_buf_set_lines(uint64_t channel_id, Buffer buf, Integer start, Integer 
 /// @param start_col        Starting column (byte offset) on first line
 /// @param end_row          Last line index, inclusive
 /// @param end_col          Ending column (byte offset) on last line, exclusive
-/// @param replacement      Array of lines to use as replacement
+/// @param text             List of lines (|api-lines| binary mode), or a multiline String
+///                         |api-string|: `"a\nb"` => `{ "a", "b" }`, `"a\n"` => `{ "a", "" }`.
 /// @param[out] err         Error details, if any
 void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integer start_col,
-                       Integer end_row, Integer end_col, ArrayOf(String) replacement, Arena *arena,
-                       Error *err)
+                       Integer end_row, Integer end_col, Union(String, ArrayOf(String)) text,
+                       Arena *arena, Error *err)
   FUNC_API_SINCE(7)
-  FUNC_API_TEXTLOCK_ALLOW_CMDWIN
+  FUNC_API_TEXTLOCK
 {
+  bool disallow_nl = (channel_id != VIML_INTERNAL_CALL);
+  Array repl;
+  if (!api_object_to_lines(text, "text", disallow_nl, true, &repl, arena, err)) {
+    return;
+  }
   MAXSIZE_TEMP_ARRAY(scratch, 1);
-  if (replacement.size == 0) {
+  if (repl.size == 0) {
     ADD_C(scratch, STATIC_CSTR_AS_OBJ(""));
-    replacement = scratch;
+    repl = scratch;
   }
 
   buf_T *b = api_buf_ensure_loaded(buf, err);
@@ -534,12 +544,7 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
     return;
   });
 
-  bool disallow_nl = (channel_id != VIML_INTERNAL_CALL);
-  if (!check_string_array(replacement, "replacement string", disallow_nl, err)) {
-    return;
-  }
-
-  size_t new_len = replacement.size;
+  size_t new_len = repl.size;
 
   bcount_t new_byte = 0;
   bcount_t old_byte = 0;
@@ -556,12 +561,12 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
     old_byte += (bcount_t)end_col + 1;
   }
 
-  String first_item = replacement.items[0].data.string;
-  String last_item = replacement.items[replacement.size - 1].data.string;
+  String first_item = repl.items[0].data.string;
+  String last_item = repl.items[repl.size - 1].data.string;
 
   size_t firstlen = (size_t)start_col + first_item.size;
   size_t last_part_len = (size_t)len_at_end - (size_t)end_col;
-  if (replacement.size == 1) {
+  if (repl.size == 1) {
     firstlen += last_part_len;
   }
   char *first = arena_allocz(arena, firstlen);
@@ -569,7 +574,7 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
   memcpy(first, str_at_start, (size_t)start_col);
   memcpy(first + start_col, first_item.data, first_item.size);
   memchrsub(first + start_col, NUL, NL, first_item.size);
-  if (replacement.size == 1) {
+  if (repl.size == 1) {
     memcpy(first + start_col + first_item.size, str_at_end + end_col, last_part_len);
   } else {
     last = arena_allocz(arena, last_item.size + last_part_len);
@@ -582,7 +587,7 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
   lines[0] = first;
   new_byte += (bcount_t)(first_item.size);
   for (size_t i = 1; i < new_len - 1; i++) {
-    const String l = replacement.items[i].data.string;
+    const String l = repl.items[i].data.string;
 
     // Fill lines[i] with l's contents. Convert NULs to newlines as required by
     // NL-used-for-NUL.
@@ -590,8 +595,8 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
     memchrsub(lines[i], NUL, NL, l.size);
     new_byte += (bcount_t)(l.size) + 1;
   }
-  if (replacement.size > 1) {
-    lines[replacement.size - 1] = last;
+  if (repl.size > 1) {
+    lines[repl.size - 1] = last;
     new_byte += (bcount_t)(last_item.size) + 1;
   }
 
@@ -669,8 +674,8 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
     mark_adjust_buf(b, (linenr_T)start_row, (linenr_T)end_row - 1, adjust, (linenr_T)extra,
                     true, kMarkAdjustApi, kExtmarkNOOP);
 
-    if (VIsual_active && b == curbuf && VIsual_mode != Ctrl_V) {
-      fix_pos_col(b, &VIsual, (linenr_T)start_row, (colnr_T)start_col, (linenr_T)end_row,
+    if (Visual.active && b == curbuf && Visual.mode != Ctrl_V) {
+      fix_pos_col(b, &Visual.start, (linenr_T)start_row, (colnr_T)start_col, (linenr_T)end_row,
                   (colnr_T)end_col, (linenr_T)new_len, (colnr_T)last_item.size, 1);
       check_visual_pos();
     }
@@ -680,7 +685,8 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
                    (int)new_len - 1, (colnr_T)last_item.size, new_byte,
                    kExtmarkUndo);
 
-    changed_lines(b, (linenr_T)start_row, 0, (linenr_T)end_row + 1, (linenr_T)extra, true);
+    changed_lines(b, (linenr_T)start_row, (colnr_T)start_col, (linenr_T)end_row + 1,
+                  (linenr_T)extra, true);
 
     FOR_ALL_TAB_WINDOWS(tp, win) {
       if (win->w_buffer == b) {
@@ -711,7 +717,7 @@ void nvim_buf_set_text(uint64_t channel_id, Buffer buf, Integer start_row, Integ
 /// @param end_col    Ending column (byte offset) on last line, exclusive
 /// @param opts       Optional parameters. Currently unused.
 /// @param[out] err   Error details, if any
-/// @return Array of lines, or empty array for unloaded buffer.
+/// @return Lines (|api-lines| binary mode), or empty array for unloaded buffer.
 ArrayOf(String) nvim_buf_get_text(uint64_t channel_id, Buffer buf,
                                   Integer start_row, Integer start_col,
                                   Integer end_row, Integer end_col,
@@ -888,19 +894,25 @@ void nvim_buf_set_keymap(uint64_t channel_id, Buffer buf, String mode, String lh
                          Dict(keymap) *opts, Error *err)
   FUNC_API_SINCE(6)
 {
-  modify_keymap(channel_id, buf, false, mode, lhs, rhs, opts, err);
+  modify_keymap(channel_id, buf, MAPTYPE_MAP, mode, lhs, rhs, opts, err);
 }
 
 /// Unmaps a buffer-local |mapping| for the given mode.
 ///
 /// @see |nvim_del_keymap()|
 ///
-/// @param  buf  Buffer id, or 0 for current buffer
-void nvim_buf_del_keymap(uint64_t channel_id, Buffer buf, String mode, String lhs, Error *err)
+/// @param  buf   Buffer id, or 0 for current buffer
+/// @param  mode  Mode short-name ("n", "i", "v", ...)
+/// @param  lhs   Left-hand-side |{lhs}| of the mapping.
+/// @param  opts  Optional parameters.
+///               - lhs: When true, only match {lhs}, not {rhs}.
+void nvim_buf_del_keymap(uint64_t channel_id, Buffer buf, String mode, String lhs,
+                         Dict(keymap_del) *opts, Error *err)
   FUNC_API_SINCE(6)
 {
   String rhs = { .data = "", .size = 0 };
-  modify_keymap(channel_id, buf, true, mode, lhs, rhs, NULL, err);
+  int maptype = opts && opts->lhs ? MAPTYPE_UNMAP_LHS : MAPTYPE_UNMAP;
+  modify_keymap(channel_id, buf, maptype, mode, lhs, rhs, NULL, err);
 }
 
 /// Sets a buffer-scoped (b:) variable
@@ -938,7 +950,10 @@ void nvim_buf_del_var(Buffer buf, String name, Error *err)
   dict_set_var(b->b_vars, name, NIL, true, false, NULL, err);
 }
 
-/// Gets the full file name for the buffer
+/// Gets the full/absolute filepath of the buffer, or the buffer name for non-file buffers.
+///
+/// If the buffer represents a directory, the name ends with a path separator,
+/// unless it was changed by |:file| or |nvim_buf_set_name()|.
 ///
 /// @param buf     Buffer id, or 0 for current buffer
 /// @param[out] err   Error details, if any
@@ -980,11 +995,15 @@ void nvim_buf_set_name(Buffer buf, String name, Error *err)
       p_acd = false;
     }
 
-    // Using aucmd_*: autocommands will be executed by rename_buffer
-    aco_save_T aco = { 0 };
-    aucmd_prepbuf(&aco, b);
-    ren_ret = rename_buffer(name.data);
-    aucmd_restbuf(&aco);
+    // Resolve relative name before ctx_switch() (which may apply :bcd).
+    char *ffname = *name.data != NUL ? fix_fname(name.data) : NULL;
+
+    // Switch context to `b`. Autocommands will be executed by rename_buffer.
+    CtxSwitch aco = { 0 };
+    ctx_switch(&aco, NULL, NULL, b, 0);
+    ren_ret = rename_buffer(ctx_cwd_changed(&aco) && ffname != NULL ? ffname : name.data);
+    ctx_restore(&aco);
+    xfree(ffname);
 
     if (!is_curbuf) {
       RedrawingDisabled--;
@@ -1220,13 +1239,13 @@ Object nvim_buf_call(Buffer buf, LuaRef fn, lua_State *lstate, Error *err)
   }
 
   TRY_WRAP(err, {
-    aco_save_T aco = { 0 };
-    aucmd_prepbuf(&aco, b);
+    CtxSwitch cs = { 0 };
+    ctx_switch(&cs, NULL, NULL, b, 0);
 
     Array args = ARRAY_DICT_INIT;
     nlua_call_ref(fn, NULL, args, kRetMultiStack, NULL, err);
 
-    aucmd_restbuf(&aco);
+    ctx_restore(&cs);
   });
 
   return NIL;  // kRetMultiStack: values are already on the lua stack
@@ -1240,7 +1259,7 @@ Dict nvim__buf_stats(Buffer buf, Arena *arena, Error *err)
     return (Dict)ARRAY_DICT_INIT;
   }
 
-  Dict rv = arena_dict(arena, 7);
+  Dict rv = arena_dict(arena, 8);
   // Number of times the cached line was flushed.
   // This should generally not increase while editing the same
   // line in the same mode.
@@ -1254,6 +1273,7 @@ Dict nvim__buf_stats(Buffer buf, Arena *arena, Error *err)
   PUT_C(rv, "dirty_bytes", INTEGER_OBJ((Integer)b->deleted_bytes));
   PUT_C(rv, "dirty_bytes2", INTEGER_OBJ((Integer)b->deleted_bytes2));
   PUT_C(rv, "virt_blocks", INTEGER_OBJ((Integer)buf_meta_total(b, kMTMetaLines)));
+  PUT_C(rv, "conceal_providers", INTEGER_OBJ(b->b_conceal_providers));
 
   u_header_T *uhp = NULL;
   if (b->b_u_curhead != NULL) {

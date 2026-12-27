@@ -1,6 +1,7 @@
 local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 
+local describe, it, before_each, after_each = t.describe, t.it, t.before_each, t.after_each
 local mkdir = t.mkdir
 local clear = n.clear
 local eq = t.eq
@@ -15,9 +16,9 @@ local command = n.command
 local fname = 'Xtest-functional-eval-writefile'
 local dname = fname .. '.d'
 local dfname_tail = '1'
-local dfname = dname .. '/' .. dfname_tail
+local dfname = vim.fs.joinpath(dname, dfname_tail)
 local ddname_tail = '2'
-local ddname = dname .. '/' .. ddname_tail
+local ddname = vim.fs.joinpath(dname, ddname_tail)
 
 before_each(function()
   mkdir(dname)
@@ -107,9 +108,18 @@ describe('writefile()', function()
     eq('a\0', read_file(fname))
   end)
 
-  it('writes Lua (binary) strings to a file', function()
+  it('writes Lua (binary) strings', function()
     eq(0, exec_lua([[return vim.fn.writefile('foo\0bar', ..., 'b')]], fname))
     eq('foo\0bar', read_file(fname))
+  end)
+
+  it('writes RPC-API (binary) String', function()
+    eq(0, api.nvim_call_function('writefile', { 'foobar', fname }))
+    eq('foobar', read_file(fname))
+    eq(0, api.nvim_call_function('writefile', { 'foo\0bar', fname }))
+    eq('foo\0bar', read_file(fname))
+    command(('call writefile("foo", "%s")'):format(fname))
+    eq('foo', read_file(fname))
   end)
 
   it('shows correct file name when supplied numbers', function()
@@ -160,12 +170,17 @@ describe('writefile()', function()
       'Vim(call):E118: Too many arguments for function: writefile',
       pcall_err(command, ('call writefile([], "%s", "b", 1)'):format(fname))
     )
-    for _, arg in ipairs({ '0', '0.0', 'function("tr")', '{}', '"test"' }) do
+    for _, arg in ipairs({ '0', '0.0', 'function("tr")', '{}' }) do
       eq(
         'Vim(call):E475: Invalid argument: writefile() first argument must be a List or a Blob',
         pcall_err(command, ('call writefile(%s, "%s", "b")'):format(arg, fname))
       )
     end
+    n.feed((':call writefile("test", "%s", "b")<CR>'):format(fname))
+    eq(
+      'E475: Invalid argument: writefile() first argument must be a List or a Blob',
+      n.eval('v:errmsg')
+    )
     for _, args in ipairs({ '[], %s, "b"', '[], "' .. fname .. '", %s' }) do
       eq(
         'Vim(call):E730: Using a List as a String',

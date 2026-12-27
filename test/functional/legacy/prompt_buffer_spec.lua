@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local feed = n.feed
 local fn = n.call
 local source = n.source
@@ -542,10 +543,11 @@ describe('prompt buffer', function()
       {5:-- INSERT --}             |
     ]])
     feed('<Esc>u')
+    -- Nvim: the cursor returns to its pre-"S" position (|restore-undo-cursor|).
     screen:expect([[
       cmd: tests-initial       |
       Command: "tests-initial" |
-      ^cmd: hello               |
+      cmd: hell^o               |
       {1:~                        }|
       {3:[Prompt]                 }|
       other buffer             |
@@ -560,7 +562,7 @@ describe('prompt buffer', function()
     screen:expect([[
       cmd: tests-initial       |
       Command: "tests-initial" |
-      c^md > hello              |
+      cmd > hell^o              |
       {1:~                        }|
       {3:[Prompt]                 }|
       other buffer             |
@@ -1150,5 +1152,37 @@ describe('prompt buffer', function()
     -- Should only keep 3 lines above the prompt (scrollback limit = 3)
     local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
     eq({ '> c', '> d', '> e', '> ' }, lines)
+  end)
+
+  local function test_callback_closes_prompt_buffer_with_scrollback(bufhidden)
+    -- NOTE: 'scrollback' is set on both the old buffer and the prompt buffer.
+    api.nvim_set_option_value('scrollback', 2, {})
+    local old_buf = api.nvim_get_current_buf()
+    local lines = { 'line 1', 'line 2', 'line 3', 'line 4' }
+    api.nvim_buf_set_lines(0, 0, -1, true, lines)
+    command('1new')
+    local prompt_buf = api.nvim_get_current_buf()
+    local prompt_win = api.nvim_get_current_win()
+    exec_lua(function()
+      vim.api.nvim_set_option_value('bufhidden', bufhidden, { buf = prompt_buf })
+      vim.api.nvim_set_option_value('buftype', 'prompt', { buf = prompt_buf })
+      vim.fn.prompt_setprompt(prompt_buf, 'Prompt: ')
+      vim.fn.prompt_setcallback(prompt_buf, function()
+        vim.api.nvim_win_close(prompt_win, true)
+      end)
+    end)
+    feed('<CR>')
+    eq(old_buf, api.nvim_get_current_buf())
+    eq(lines, api.nvim_buf_get_lines(old_buf, 0, -1, true))
+  end
+
+  describe("callback closes prompt buffer with 'scrollback' limit #43307", function()
+    it('and bufhidden=hide', function()
+      test_callback_closes_prompt_buffer_with_scrollback('hide')
+    end)
+
+    it('and bufhidden=wipe', function()
+      test_callback_closes_prompt_buffer_with_scrollback('wipe')
+    end)
   end)
 end)

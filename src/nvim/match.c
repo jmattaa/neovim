@@ -317,12 +317,14 @@ void init_search_hl(win_T *wp, match_T *search_hl)
   // time limit is set at the toplevel, for all windows
 }
 
+/// @param buf       buffer for the match
 /// @param shl       points to a match. Fill on match.
 /// @param posmatch  match item with positions
 /// @param mincol    minimal column for a match
 ///
 /// @return one on match, otherwise return zero.
-static int next_search_hl_pos(match_T *shl, linenr_T lnum, matchitem_T *match, colnr_T mincol)
+static int next_search_hl_pos(buf_T *buf, match_T *shl, linenr_T lnum, matchitem_T *match,
+                              colnr_T mincol)
   FUNC_ATTR_NONNULL_ALL
 {
   int found = -1;
@@ -353,16 +355,25 @@ static int next_search_hl_pos(match_T *shl, linenr_T lnum, matchitem_T *match, c
   }
   match->mit_pos_cur = 0;
   if (found >= 0) {
-    colnr_T start = match->mit_pos_array[found].col == 0
-                    ? 0 : match->mit_pos_array[found].col - 1;
-    colnr_T end = match->mit_pos_array[found].col == 0
-                  ? MAXCOL : start + match->mit_pos_array[found].len;
+    llpos_T *pos = &match->mit_pos_array[found];
+    varnumber_T start = pos->col == 0 ? 0 : (varnumber_T)pos->col - 1;
+    varnumber_T end = pos->col == 0 ? MAXCOL : start + pos->len;
+
+    // The column and length are given by the user.  A position after the
+    // end of the line, or one that ends before the start of the line, does
+    // not match.  Otherwise clamp the columns, so that they can be used to
+    // index the line and don't overflow.
+    if (start > ml_get_buf_len(buf, lnum) || (start < 0 && end <= 0)) {
+      return 0;
+    }
+    start = MAX(start, 0);
+    end = MIN(end, MAXCOL);
 
     shl->lnum = lnum;
     shl->rm.startpos[0].lnum = 0;
-    shl->rm.startpos[0].col = start;
+    shl->rm.startpos[0].col = (colnr_T)start;
     shl->rm.endpos[0].lnum = 0;
-    shl->rm.endpos[0].col = end;
+    shl->rm.endpos[0].col = (colnr_T)end;
     shl->is_addpos = true;
     shl->has_cursor = false;
     match->mit_pos_cur = found + 1;
@@ -390,7 +401,7 @@ static void next_search_hl(win_T *win, match_T *search_hl, match_T *shl, linenr_
   const int called_emsg_before = called_emsg;
 
   // for :{range}s/pat only highlight inside the range
-  if ((lnum < search_first_line || lnum > search_last_line) && cur == NULL) {
+  if ((lnum < Search.first_line || lnum > Search.last_line) && cur == NULL) {
     shl->lnum = 0;
     return;
   }
@@ -423,7 +434,7 @@ static void next_search_hl(win_T *win, match_T *search_hl, match_T *shl, linenr_
     // 3. Vi compatible searching: continue at end of previous match.
     if (shl->lnum == 0) {
       matchcol = 0;
-    } else if (vim_strchr(p_cpo, CPO_SEARCH) == NULL
+    } else if (vim_strchr(p_cpo, kCpoSearch) == NULL
                || (shl->rm.endpos[0].lnum == 0
                    && shl->rm.endpos[0].col <= shl->rm.startpos[0].col)) {
       matchcol = shl->rm.startpos[0].col;
@@ -466,7 +477,7 @@ static void next_search_hl(win_T *win, match_T *search_hl, match_T *shl, linenr_
         break;
       }
     } else if (cur != NULL) {
-      nmatched = next_search_hl_pos(shl, lnum, cur, matchcol);
+      nmatched = next_search_hl_pos(win->w_buffer, shl, lnum, cur, matchcol);
     }
     if (nmatched == 0) {
       shl->lnum = 0;                    // no match found
@@ -966,6 +977,7 @@ void f_setmatches(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     if (di == NULL) {
       if (s == NULL) {
         s = tv_list_alloc(9);
+        tv_list_ref(s);
       }
 
       // match from matchaddpos()
@@ -975,11 +987,11 @@ void f_setmatches(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
         dictitem_T *const pos_di = tv_dict_find(d, buf, -1);
         if (pos_di != NULL) {
           if (pos_di->di_tv.v_type != VAR_LIST) {
+            tv_list_unref(s);
             return;
           }
 
           tv_list_append_tv(s, &pos_di->di_tv);
-          tv_list_ref(s);
         } else {
           break;
         }

@@ -13,13 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event.pull_request.draft == false
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - uses: ./.github/actions/setup
+      - uses: $/.github/actions/setup
 
       - name: Build
         run: |
@@ -27,6 +27,8 @@ jobs:
           cmake --build .deps
           cmake --preset ci
           cmake --build build
+
+      - uses: $/.github/actions/cache-save
 
       - name: lintcommit
         run: cmake --build build --target lintcommit

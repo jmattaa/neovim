@@ -29,7 +29,7 @@
 # define strcaseeq(a, b) (strcasecmp(a, b) == 0)
 #endif
 
-struct TermKeyDriver termkey_driver_ti = {
+static struct TermKeyDriver termkey_driver_ti = {
   .name = "terminfo",
 
   .new_driver = new_driver_ti,
@@ -41,7 +41,7 @@ struct TermKeyDriver termkey_driver_ti = {
   .peekkey = peekkey_ti,
 };
 
-struct TermKeyDriver termkey_driver_csi = {
+static struct TermKeyDriver termkey_driver_csi = {
   .name = "CSI",
 
   .new_driver = new_driver_csi,
@@ -624,6 +624,14 @@ size_t termkey_get_buffer_remaining(TermKey *tk)
   return tk->buffsize - tk->buffcount;
 }
 
+/// True if `tk->buffer` starts with a DCS/OSC/APC string whose content starts with a digit, like
+/// a response to a query ("\x1b]52;c;…", "\x1bP1+r…"), not <M-P>, <M-]>, <M-_>.
+bool termkey_response_pending(TermKey *tk)
+{
+  return tk->buffcount > 2 && CHARAT(0) == 0x1b
+         && (CHARAT(1) == 'P' || CHARAT(1) == ']' || CHARAT(1) == '_') && isdigit(CHARAT(2));
+}
+
 static void eat_bytes(TermKey *tk, size_t count)
 {
   if (count >= tk->buffcount) {
@@ -912,6 +920,17 @@ static TermKeyResult peekkey_simple(TermKey *tk, TermKeyKey *key, int force, siz
 
     switch (metakey_result) {
     case TERMKEY_RES_KEY:
+      if (key->event == TERMKEY_EVENT_REPEAT || key->event == TERMKEY_EVENT_RELEASE
+          || key->type == TERMKEY_TYPE_DCS || key->type == TERMKEY_TYPE_OSC
+          || key->type == TERMKEY_TYPE_APC) {
+        // A repeat or release event's modifiers are encoded in its escape sequence, and a
+        // DCS/OSC/APC string (terminal response) is not a key, so a preceding Esc cannot be its
+        // Alt modifier, and can only be an <Esc> press.
+        key->event = TERMKEY_EVENT_PRESS;
+        (*tk->method.emit_codepoint)(tk, b0, key);
+        *nbytep = 1;
+        return TERMKEY_RES_KEY;
+      }
       key->modifiers |= TERMKEY_KEYMOD_ALT;
       (*nbytep)++;
       break;

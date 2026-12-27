@@ -10,9 +10,9 @@
 #include "nvim/buffer.h"
 #include "nvim/buffer_defs.h"
 #include "nvim/change.h"
+#include "nvim/context.h"
 #include "nvim/cursor.h"
 #include "nvim/drawscreen.h"
-#include "nvim/edit.h"
 #include "nvim/eval.h"
 #include "nvim/eval/buffer.h"
 #include "nvim/eval/funcs.h"
@@ -22,7 +22,9 @@
 #include "nvim/ex_cmds.h"
 #include "nvim/extmark.h"
 #include "nvim/globals.h"
+#include "nvim/insert.h"
 #include "nvim/macros_defs.h"
+#include "nvim/mark.h"
 #include "nvim/memline.h"
 #include "nvim/memory.h"
 #include "nvim/move.h"
@@ -36,7 +38,7 @@
 
 typedef struct {
   win_T *cob_curwin_save;
-  aco_save_T cob_aco;
+  CtxSwitch cob_aco;
   int cob_using_aco;
   int cob_save_VIsual_active;
 } cob_T;
@@ -95,8 +97,8 @@ static void change_other_buffer_prepare(cob_T *cob, buf_T *buf)
 
   // Set "curbuf" to the buffer being changed.  Then make sure there is a
   // window for it to handle any side effects.
-  cob->cob_save_VIsual_active = VIsual_active;
-  VIsual_active = false;
+  cob->cob_save_VIsual_active = Visual.active;
+  Visual.active = false;
   cob->cob_curwin_save = curwin;
   curbuf = buf;
   find_win_for_curbuf();  // simplest: find existing window for "buf"
@@ -105,7 +107,7 @@ static void change_other_buffer_prepare(cob_T *cob, buf_T *buf)
     // No existing window for this buffer.  It is dangerous to have
     // curwin->w_buffer differ from "curbuf", use the autocmd window.
     curbuf = curwin->w_buffer;
-    aucmd_prepbuf(&cob->cob_aco, buf);
+    ctx_switch(&cob->cob_aco, NULL, NULL, buf, 0);
     cob->cob_using_aco = true;
   }
 }
@@ -113,12 +115,12 @@ static void change_other_buffer_prepare(cob_T *cob, buf_T *buf)
 static void change_other_buffer_restore(cob_T *cob)
 {
   if (cob->cob_using_aco) {
-    aucmd_restbuf(&cob->cob_aco);
+    ctx_restore(&cob->cob_aco);
   } else {
     curwin = cob->cob_curwin_save;
     curbuf = curwin->w_buffer;
   }
-  VIsual_active = cob->cob_save_VIsual_active;
+  Visual.active = cob->cob_save_VIsual_active;
 }
 
 /// Set line or list of lines in buffer "buf" to "lines".
@@ -191,7 +193,7 @@ static void set_buffer_lines(buf_T *buf, linenr_T lnum_arg, bool append, typval_
     // undone separately from what was previously inserted.
     if (u_sync_once == 2) {
       u_sync_once = 1;  // notify that u_sync() was called
-      u_sync(true);
+      u_sync(curbuf, true);
     }
 
     if (!append && lnum <= curbuf->b_ml.ml_line_count) {
@@ -250,6 +252,8 @@ void f_append(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   const linenr_T lnum = tv_get_lnum(&argvars[0]);
   if (did_emsg == did_emsg_before) {
     set_buffer_lines(curbuf, lnum, true, &argvars[1], rettv);
+  } else {
+    rettv->vval.v_number = 1;  // FAIL
   }
 }
 
@@ -264,6 +268,8 @@ static void buf_set_append_line(typval_T *argvars, typval_T *rettv, bool append)
     const linenr_T lnum = tv_get_lnum_buf(&argvars[1], buf);
     if (did_emsg == did_emsg_before) {
       set_buffer_lines(buf, lnum, append, &argvars[2], rettv);
+    } else {
+      rettv->vval.v_number = 1;  // FAIL
     }
   }
 }
@@ -272,6 +278,109 @@ static void buf_set_append_line(typval_T *argvars, typval_T *rettv, bool append)
 void f_appendbufline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 {
   buf_set_append_line(argvars, rettv, true);
+}
+
+/// Trim lines above the prompt to enforce 'scrollback' limit
+static void prompt_trim_scrollback(buf_T *buf)
+  FUNC_ATTR_NONNULL_ALL
+{
+  if (buf->b_p_scbk <= 0) {
+    return;
+  }
+
+  linenr_T prompt_line = buf->b_prompt_start.mark.lnum;
+  linenr_T above_prompt = prompt_line - 1;
+  if (above_prompt <= (linenr_T)buf->b_p_scbk) {
+    return;
+  }
+
+  linenr_T to_delete = above_prompt - (linenr_T)buf->b_p_scbk;
+  for (linenr_T i = 0; i < to_delete; i++) {
+    ml_delete_buf(buf, 1, false);
+  }
+  mark_adjust_buf(buf, 1, to_delete, MAXLNUM, -to_delete, true,
+                  kMarkAdjustNormal, kExtmarkUndo);
+  deleted_lines_buf(buf, 1, to_delete);
+
+  FOR_ALL_TAB_WINDOWS(tp, wp) {
+    if (wp->w_buffer == buf) {
+      wp->w_cursor.lnum = wp->w_cursor.lnum <= to_delete
+                          ? 1
+                          : wp->w_cursor.lnum - to_delete;
+      if (wp->w_cursor.lnum > wp->w_buffer->b_ml.ml_line_count) {
+        wp->w_cursor.lnum = wp->w_buffer->b_ml.ml_line_count;
+      }
+    }
+  }
+  check_cursor_col(curwin);
+}
+
+/// Invokes the user-defined callback defined for the current prompt-buffer.
+void prompt_invoke_callback(void)
+{
+  typval_T rettv;
+  typval_T argv[2];
+  linenr_T lnum = curbuf->b_ml.ml_line_count;
+
+  char *user_input = prompt_get_input(curbuf);
+
+  if (!user_input) {
+    return;
+  }
+
+  // Add a new line for the prompt before invoking the callback, so that
+  // text can always be inserted above the last line.
+  ml_append(lnum, "", 0, false);
+  appended_lines_mark(lnum, 1);
+  curwin->w_cursor.lnum = lnum + 1;
+  curwin->w_cursor.col = 0;
+  curbuf->b_prompt_start.mark.lnum = lnum + 1;
+
+  buf_T *buf = curbuf;
+  bufref_T bufref;
+  set_bufref(&bufref, buf);
+
+  if (buf->b_prompt_callback.type == kCallbackNone) {
+    xfree(user_input);
+    goto theend;
+  }
+
+  argv[0].v_type = VAR_STRING;
+  argv[0].vval.v_string = user_input;
+  argv[1].v_type = VAR_UNKNOWN;
+
+  callback_call(&buf->b_prompt_callback, 1, argv, &rettv);
+  tv_clear(&argv[0]);
+  tv_clear(&rettv);
+
+theend:
+  if (!bufref_valid(&bufref)) {
+    return;
+  }
+
+  // clear undo history on submit
+  u_clearallandblockfree(buf);
+
+  buf->b_prompt_start.mark.lnum = buf->b_ml.ml_line_count;
+  buf->b_prompt_append_new_line = true;
+
+  prompt_trim_scrollback(buf);
+}
+
+/// @return  true when the interrupt callback was invoked.
+bool invoke_prompt_interrupt(void)
+{
+  typval_T rettv;
+  typval_T argv[1];
+
+  if (curbuf->b_prompt_interrupt.type == kCallbackNone) {
+    return false;
+  }
+  argv[0].v_type = VAR_UNKNOWN;
+
+  int ret = callback_call(&curbuf->b_prompt_interrupt, 0, argv, &rettv);
+  tv_clear(&rettv);
+  return ret != FAIL;
 }
 
 /// "prompt_appendbuf({buffer}, string/list)" function
@@ -409,12 +518,13 @@ void f_bufloaded(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 void f_bufname(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 {
   const buf_T *buf;
+  typval_T *const tv = &argvars[0];
   rettv->v_type = VAR_STRING;
   rettv->vval.v_string = NULL;
-  if (argvars[0].v_type == VAR_UNKNOWN) {
+  if (tv->v_type == VAR_UNKNOWN) {
     buf = curbuf;
   } else {
-    buf = tv_get_buf_from_arg(&argvars[0]);
+    buf = tv_get_buf_from_arg(tv);
   }
   if (buf != NULL && buf->b_fname != NULL) {
     rettv->vval.v_string = xstrdup(buf->b_fname);
@@ -448,7 +558,7 @@ void f_bufnr(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   const char *name;
   if (buf == NULL
       && argvars[1].v_type != VAR_UNKNOWN
-      && tv_get_number_chk(&argvars[1], &error) != 0
+      && tv_get_bool_chk(&argvars[1], &error) != 0
       && !error
       && (name = tv_get_string_chk(&argvars[0])) != NULL) {
     buf = buflist_new((char *)name, NULL, 1, 0);
@@ -536,7 +646,7 @@ void f_deletebufline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   // undone separately from what was previously inserted.
   if (u_sync_once == 2) {
     u_sync_once = 1;  // notify that u_sync() was called
-    u_sync(true);
+    u_sync(curbuf, true);
   }
 
   if (u_save(first - 1, last + 1) == FAIL) {
@@ -584,7 +694,7 @@ static dict_T *get_buffer_info(buf_T *buf)
   tv_dict_add_nr(dict, S_LEN("changed"), bufIsChanged(buf));
   tv_dict_add_nr(dict, S_LEN("changedtick"), buf_get_changedtick(buf));
   tv_dict_add_nr(dict, S_LEN("hidden"), buf->b_ml.ml_mfp != NULL && buf->b_nwindows == 0);
-  tv_dict_add_nr(dict, S_LEN("command"), buf == cmdwin_buf);
+  tv_dict_add_nr(dict, S_LEN("command"), bt_cmdwin(buf));
 
   // Get a reference to buffer variables
   tv_dict_add_dict(dict, S_LEN("variables"), buf->b_vars);
@@ -624,23 +734,11 @@ void f_getbufinfo(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     dict_T *sel_d = argvars[0].vval.v_dict;
 
     if (sel_d != NULL) {
-      dictitem_T *di;
-
       filtered = true;
 
-      di = tv_dict_find(sel_d, S_LEN("buflisted"));
-      if (di != NULL && tv_get_number(&di->di_tv)) {
-        sel_buflisted = true;
-      }
-
-      di = tv_dict_find(sel_d, S_LEN("bufloaded"));
-      if (di != NULL && tv_get_number(&di->di_tv)) {
-        sel_bufloaded = true;
-      }
-      di = tv_dict_find(sel_d, S_LEN("bufmodified"));
-      if (di != NULL && tv_get_number(&di->di_tv)) {
-        sel_bufmodified = true;
-      }
+      sel_buflisted = tv_dict_get_bool(sel_d, "buflisted", false);
+      sel_bufloaded = tv_dict_get_bool(sel_d, "bufloaded", false);
+      sel_bufmodified = tv_dict_get_bool(sel_d, "bufmodified", false);
     }
   } else if (argvars[0].v_type != VAR_UNKNOWN) {
     // Information about one buffer.  Argument specifies the buffer
@@ -714,15 +812,19 @@ static void get_buffer_lines(buf_T *buf, linenr_T start, linenr_T end, bool retl
 ///                 false: "getbufoneline()" function
 static void getbufline(typval_T *argvars, typval_T *rettv, bool retlist)
 {
+  linenr_T lnum = 1;
+  linenr_T end = 1;
   const int did_emsg_before = did_emsg;
   buf_T *const buf = tv_get_buf_from_arg(&argvars[0]);
-  const linenr_T lnum = tv_get_lnum_buf(&argvars[1], buf);
-  if (did_emsg > did_emsg_before) {
-    return;
+  if (buf != NULL) {
+    lnum = tv_get_lnum_buf(&argvars[1], buf);
+    if (did_emsg > did_emsg_before) {
+      return;
+    }
+    end = (argvars[2].v_type == VAR_UNKNOWN
+           ? lnum
+           : tv_get_lnum_buf(&argvars[2], buf));
   }
-  const linenr_T end = (argvars[2].v_type == VAR_UNKNOWN
-                        ? lnum
-                        : tv_get_lnum_buf(&argvars[2], buf));
 
   get_buffer_lines(buf, lnum, end, retlist, rettv);
 }
@@ -770,33 +872,8 @@ void f_setline(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   linenr_T lnum = tv_get_lnum(&argvars[0]);
   if (did_emsg == did_emsg_before) {
     set_buffer_lines(curbuf, lnum, false, &argvars[1], rettv);
-  }
-}
-
-/// Make "buf" the current buffer.
-///
-/// restore_buffer() MUST be called to undo.
-/// No autocommands will be executed. Use aucmd_prepbuf() if there are any.
-void switch_buffer(bufref_T *save_curbuf, buf_T *buf)
-{
-  block_autocmds();
-  set_bufref(save_curbuf, curbuf);
-  curbuf->b_nwindows--;
-  curbuf = buf;
-  curwin->w_buffer = buf;
-  curbuf->b_nwindows++;
-}
-
-/// Restore the current buffer after using switch_buffer().
-void restore_buffer(bufref_T *save_curbuf)
-{
-  unblock_autocmds();
-  // Check for valid buffer, just in case.
-  if (bufref_valid(save_curbuf)) {
-    curbuf->b_nwindows--;
-    curwin->w_buffer = save_curbuf->br_buf;
-    curbuf = save_curbuf->br_buf;
-    curbuf->b_nwindows++;
+  } else {
+    rettv->vval.v_number = 1;  // FAIL
   }
 }
 
@@ -840,6 +917,46 @@ void f_prompt_setinterrupt(typval_T *argvars, typval_T *rettv, EvalFuncData fptr
 
   callback_free(&buf->b_prompt_interrupt);
   buf->b_prompt_interrupt = interrupt_callback;
+}
+
+/// "prompt_getprompt({buffer})" function
+void f_prompt_getprompt(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
+  FUNC_ATTR_NONNULL_ALL
+{
+  // return an empty string by default, e.g. it's not a prompt buffer
+  rettv->v_type = VAR_STRING;
+  rettv->vval.v_string = NULL;
+
+  buf_T *const buf = tv_get_buf_from_arg(&argvars[0]);
+  if (buf == NULL) {
+    return;
+  }
+
+  if (!bt_prompt(buf)) {
+    return;
+  }
+
+  rettv->vval.v_string = xstrdup(buf_prompt_text(buf));
+}
+
+/// "prompt_getinput({buffer})" function
+void f_prompt_getinput(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
+  FUNC_ATTR_NONNULL_ALL
+{
+  // return an empty string by default, e.g. it's not a prompt buffer
+  rettv->v_type = VAR_STRING;
+  rettv->vval.v_string = NULL;
+
+  buf_T *const buf = tv_get_buf_from_arg(&argvars[0]);
+  if (buf == NULL) {
+    return;
+  }
+
+  if (!bt_prompt(buf)) {
+    return;
+  }
+
+  rettv->vval.v_string = prompt_get_input(buf);
 }
 
 /// "prompt_setprompt({buffer}, {text})" function

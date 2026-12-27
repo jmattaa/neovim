@@ -366,6 +366,8 @@ typedef struct {
   hashtab_T af_pref;            // hashtable for prefixes, affheader_T
   hashtab_T af_suff;            // hashtable for suffixes, affheader_T
   hashtab_T af_comp;            // hashtable for compound flags, compitem_T
+  garray_T af_pref_idx;         // af_pref headers sorted by flag
+  garray_T af_suff_idx;         // af_suff headers sorted by flag
 } afffile_T;
 
 #define AFT_CHAR        0       // flags are one character
@@ -397,6 +399,12 @@ typedef struct {
   int ah_follows;               // another affix block should be following
   affentry_T *ah_first;         // first affix entry
 } affheader_T;
+
+// Affix header together with its flag, used to find headers by flag.
+typedef struct {
+  unsigned ai_flag;             // "ah_flag" of the header
+  affheader_T *ai_ah;
+} affidx_T;
 
 #define HI2AH(hi)   ((affheader_T *)(hi)->hi_key)
 
@@ -611,6 +619,7 @@ slang_T *spell_load_file(char *fname, char *lang, slang_T *old_lp, bool silent)
   slang_T *lp = NULL;
   int res;
   bool did_estack_push = false;
+  bool had_soundfold = false;
   ESTACK_CHECK_DECLARATION;
 
   FILE *fd = os_fopen(fname, "r");
@@ -722,11 +731,16 @@ slang_T *spell_load_file(char *fname, char *lang, slang_T *old_lp, bool silent)
       break;
 
     case SN_SAL:
-      res = read_sal_section(fd, lp);
-      break;
-
     case SN_SOFO:
-      res = read_sofo_section(fd, lp);
+      // there should either be a SN_SAL or SN_SOFO section
+      if (had_soundfold) {
+        res = SP_FORMERROR;
+      } else if (n == SN_SAL) {
+        res = read_sal_section(fd, lp);
+      } else {
+        res = read_sofo_section(fd, lp);
+      }
+      had_soundfold = true;
       break;
 
     case SN_MAP:
@@ -860,6 +874,12 @@ static void tree_count_words(const uint8_t *byts, int byts_len, idx_T *idxs)
   int curi[MAXWLEN];
   int wordcount[MAXWLEN];
 
+  // A tree with zero length is skipped while reading, see
+  // spell_read_tree(), in which case "byts" and "idxs" are NULL.
+  if (byts == NULL || byts_len <= 0) {
+    return;
+  }
+
   arridx[0] = 0;
   curi[0] = 1;
   wordcount[0] = 0;
@@ -878,6 +898,9 @@ static void tree_count_words(const uint8_t *byts, int byts_len, idx_T *idxs)
       // Do one more byte at this node.
       idx_T n = arridx[depth] + curi[depth];
       curi[depth]++;
+      if (n >= byts_len) {
+        break;
+      }
 
       int c = byts[n];
       if (c == 0) {
@@ -890,7 +913,7 @@ static void tree_count_words(const uint8_t *byts, int byts_len, idx_T *idxs)
           n++;
           curi[depth]++;
         }
-      } else {
+      } else if (depth < MAXWLEN - 1) {
         // Normal char, go one level deeper to count the words.
         depth++;
         arridx[depth] = idxs[n];
@@ -918,7 +941,7 @@ void suggest_load_files(void)
       slang->sl_sugloaded = true;
 
       char *dotp = strrchr(slang->sl_fname, '.');
-      if (dotp == NULL || path_fnamecmp(dotp, ".spl") != 0) {
+      if (dotp == NULL || !path_equal(dotp, ".spl", kPathCmpLiteral)) {
         continue;
       }
       STRCPY(dotp, ".sug");
@@ -1339,8 +1362,6 @@ static int read_sofo_section(FILE *fd, slang_T *slang)
   int cnt;
   int res;
 
-  slang->sl_sofo = true;
-
   // <sofofromlen> <sofofrom>
   char *from = read_cnt_string(fd, 2, &cnt);
   if (cnt < 0) {
@@ -1543,6 +1564,8 @@ static int set_sofo(slang_T *lp, const char *from, const char *to)
   const char *s;
   const char *p;
 
+  free_sal_items(&lp->sl_sal);
+
   // Use "sl_sal" as an array with 256 pointers to a list of wide
   // characters.  The index is the low byte of the character.
   // The list contains from-to pairs with a terminating NUL.
@@ -1552,9 +1575,12 @@ static int set_sofo(slang_T *lp, const char *from, const char *to)
   ga_grow(gap, 256);
   memset(gap->ga_data, 0, sizeof(int *) * 256);
   gap->ga_len = 256;
+  lp->sl_sofo = true;
 
   // First count the number of items for each list.  Temporarily use
-  // sl_sal_first[] for this.
+  // sl_sal_first[] for this.  Reset it first: a preceding SN_SAL section
+  // may have set the entries to -1 via set_sal_first().
+  memset(lp->sl_sal_first, 0, sizeof(salfirst_T) * 256);
   for (p = from, s = to; *p != NUL && *s != NUL;) {
     const int c = mb_cptr2char_adv(&p);
     s += utf_ptr2len(s);
@@ -1704,10 +1730,35 @@ static int spell_read_tree(FILE *fd, uint8_t **bytsp, int *bytsp_len, idx_T **id
   if (idx < 0) {
     return idx;
   }
-  if (idx != len) {
+  if (idx != len || !tree_node_refs_valid(bp, ip, len)) {
     return SP_FORMERROR;
   }
   return 0;
+}
+
+/// Return true if every child index in the tree, including shared references
+/// read as BY_INDEX, points to the start of a node.  Nodes are stored one after
+/// the other, so their starts are found by stepping over the sibling counts.
+static bool tree_node_refs_valid(const uint8_t *byts, const idx_T *idxs, int len)
+{
+  char *is_node = xcalloc(1, (size_t)len);
+  bool ok = true;
+
+  for (int i = 0; i < len; i += byts[i] + 1) {
+    is_node[i] = true;
+  }
+
+  for (int i = 0; i < len && ok; i += byts[i] + 1) {
+    for (int j = i + 1; j <= i + byts[i]; j++) {
+      if (byts[j] != 0 && (idxs[j] < 0 || idxs[j] >= len || !is_node[idxs[j]])) {
+        ok = false;
+        break;
+      }
+    }
+  }
+
+  xfree(is_node);
+  return ok;
 }
 
 /// Read one row of siblings from the spell file and store it in the byte array
@@ -1742,7 +1793,7 @@ static idx_T read_tree_node(FILE *fd, uint8_t *byts, idx_T *idxs, int maxidx, id
     return SP_TRUNCERROR;
   }
 
-  if (startidx + len >= maxidx) {
+  if (len >= maxidx - startidx) {
     return SP_FORMERROR;
   }
   byts[idx++] = (uint8_t)len;
@@ -1764,15 +1815,23 @@ static idx_T read_tree_node(FILE *fd, uint8_t *byts, idx_T *idxs, int maxidx, id
           // byte, the condition index shifted up 8 bits, the flags
           // shifted up 24 bits.
           if (c == BY_FLAGS) {
-            c = getc(fd) << 24;                         // <pflags>
+            int n = getc(fd);                           // <pflags>
+            if (n < 0) {
+              return SP_TRUNCERROR;
+            }
+            c = n << 24;
           } else {
             c = 0;
           }
 
-          c |= getc(fd);                                // <affixID>
+          int n = getc(fd);                             // <affixID>
+          if (n < 0) {
+            return SP_TRUNCERROR;
+          }
+          c |= n;
 
-          int n = get2c(fd);                                // <prefcondnr>
-          if (n >= maxprefcondnr) {
+          n = get2c(fd);                                // <prefcondnr>
+          if (n < 0 || n >= maxprefcondnr) {
             return SP_FORMERROR;
           }
           c |= (n << 8);
@@ -1782,14 +1841,29 @@ static idx_T read_tree_node(FILE *fd, uint8_t *byts, idx_T *idxs, int maxidx, id
                     // that and prefix ID above the region.
           int c2 = c;
           c = getc(fd);                                 // <flags>
+          if (c < 0) {
+            return SP_TRUNCERROR;
+          }
           if (c2 == BY_FLAGS2) {
-            c = (getc(fd) << 8) + c;                    // <flags2>
+            int n = getc(fd);                           // <flags2>
+            if (n < 0) {
+              return SP_TRUNCERROR;
+            }
+            c = (n << 8) + c;
           }
           if (c & WF_REGION) {
-            c = (getc(fd) << 16) + c;                   // <region>
+            int n = getc(fd);                           // <region>
+            if (n < 0) {
+              return SP_TRUNCERROR;
+            }
+            c = (n << 16) + c;
           }
           if (c & WF_AFX) {
-            c = (int)((unsigned)getc(fd) << 24) + c;  // <affixID>
+            int n = getc(fd);                           // <affixID>
+            if (n < 0) {
+              return SP_TRUNCERROR;
+            }
+            c = (int)((unsigned)n << 24) + c;
           }
         }
 
@@ -1803,6 +1877,9 @@ static idx_T read_tree_node(FILE *fd, uint8_t *byts, idx_T *idxs, int maxidx, id
         }
         idxs[idx] = n + SHARED_MASK;
         c = getc(fd);                                   // <xbyte>
+        if (c <= 0) {
+          return c < 0 ? SP_TRUNCERROR : SP_FORMERROR;
+        }
       }
     }
     byts[idx++] = (uint8_t)c;
@@ -1837,7 +1914,7 @@ static void spell_reload_one(char *fname, bool added_word)
   bool didit = false;
 
   for (slang_T *slang = first_lang; slang != NULL; slang = slang->sl_next) {
-    if (path_full_compare(fname, slang->sl_fname, false, true) == kEqualFiles) {
+    if (path_equal(fname, slang->sl_fname, kPathCmpExpand)) {
       slang_clear(slang);
       if (spell_load_file(fname, NULL, slang, false) == NULL) {
         // reloading failed, clear the language
@@ -1869,16 +1946,16 @@ static void spell_reload_one(char *fname, bool added_word)
 #define CONDIT_AFF      8       // word already has an affix
 
 // Tunable parameters for when the tree is compressed.  Filled from the
-// 'mkspellmem' option.
+// 'mkspellmem' option at the start of each spell-file build.
 static int compress_start = 30000;     // memory / SBLOCKSIZE
 static int compress_inc = 100;         // memory / SBLOCKSIZE
 static int compress_added = 500000;    // word count
 
 // Check the 'mkspellmem' option.  Return FAIL if it's wrong.
-// Sets "sps_flags".
-int spell_check_msm(void)
+// Updates the compression settings only when "apply" is true.
+int spell_check_msm(char *value, bool apply)
 {
-  char *p = p_msm;
+  char *p = value;
 
   if (!ascii_isdigit(*p)) {
     return FAIL;
@@ -1909,9 +1986,11 @@ int spell_check_msm(void)
     return FAIL;
   }
 
-  compress_start = start;
-  compress_inc = incr;
-  compress_added = added;
+  if (apply) {
+    compress_start = start;
+    compress_inc = incr;
+    compress_added = added;
+  }
   return OK;
 }
 
@@ -2067,6 +2146,8 @@ static afffile_T *spell_read_aff(spellinfo_T *spin, char *fname)
   hash_init(&aff->af_pref);
   hash_init(&aff->af_suff);
   hash_init(&aff->af_comp);
+  ga_init(&aff->af_pref_idx, (int)sizeof(affidx_T), 64);
+  ga_init(&aff->af_suff_idx, (int)sizeof(affidx_T), 64);
 
   // Read all the lines in the file one by one.
   while (!vim_fgets(rline, MAXLINELEN, fd) && !got_int) {
@@ -2983,6 +3064,78 @@ static bool flag_in_afflist(int flagtype, char *afflist, unsigned flag)
   return false;
 }
 
+static int affidx_cmp(const void *a, const void *b)
+{
+  unsigned fa = ((const affidx_T *)a)->ai_flag;
+  unsigned fb = ((const affidx_T *)b)->ai_flag;
+  return fa < fb ? -1 : (fa > fb ? 1 : 0);
+}
+
+// Fill "idx" with the affix headers in "ht", sorted by flag.  Headers with
+// the same flag end up next to each other.
+static void aff_build_flag_index(hashtab_T *ht, garray_T *idx)
+{
+  ga_clear(idx);
+  ga_init(idx, (int)sizeof(affidx_T), 64);
+  int todo = (int)ht->ht_used;
+  for (hashitem_T *hi = ht->ht_array; todo > 0; hi++) {
+    if (!HASHITEM_EMPTY(hi)) {
+      todo--;
+      affidx_T *ai = GA_APPEND_VIA_PTR(affidx_T, idx);
+      ai->ai_ah = HI2AH(hi);
+      ai->ai_flag = ai->ai_ah->ah_flag;
+    }
+  }
+  if (idx->ga_len > 1) {
+    qsort(idx->ga_data, (size_t)idx->ga_len, sizeof(affidx_T), affidx_cmp);
+  }
+}
+
+// Return the index in "idx" of the first entry with flag "flag", or the
+// number of entries when there is none.
+static int aff_idx_first(const garray_T *idx, unsigned flag)
+{
+  const affidx_T *tab = idx->ga_data;
+  int lo = 0;
+  int hi = idx->ga_len;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (tab[mid].ai_flag < flag) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// Get the next flag from the affix list "*pp" and advance "*pp".  Matches the
+// tokenizing done by flag_in_afflist(): for AFT_NUM an empty field (e.g. the
+// middle one in "1,,2") is the zero flag.  Only call when "**pp" is not NUL.
+static unsigned aff_next_flag(int flagtype, char **pp)
+{
+  if (flagtype != AFT_NUM) {
+    return get_affitem(flagtype, pp);
+  }
+  int digits = getdigits_int(pp, true, 0);
+  assert(digits >= 0);
+  unsigned n = (unsigned)digits;
+  if (n == 0) {
+    n = ZERO_FLAG;
+  }
+  if (**pp != NUL) {            // skip over comma
+    (*pp)++;
+  }
+  return n;
+}
+
+static int aff_flag_cmp(const void *a, const void *b)
+{
+  unsigned fa = *(const unsigned *)a;
+  unsigned fb = *(const unsigned *)b;
+  return fa < fb ? -1 : (fa > fb ? 1 : 0);
+}
+
 // Give a warning when "spinval" and "affval" numbers are set and not the same.
 static void aff_check_number(int spinval, int affval, char *name)
 {
@@ -3052,6 +3205,8 @@ static void spell_free_aff(afffile_T *aff)
     }
   }
 
+  ga_clear(&aff->af_pref_idx);
+  ga_clear(&aff->af_suff_idx);
   hash_clear(&aff->af_pref);
   hash_clear(&aff->af_suff);
   hash_clear(&aff->af_comp);
@@ -3082,6 +3237,12 @@ static int spell_read_dic(spellinfo_T *spin, char *fname, afffile_T *affile)
 
   // The hashtable is only used to detect duplicated words.
   hash_init(&ht);
+
+  // Index the affix headers by flag, used by store_aff_word().  The affix
+  // hashtables must be complete, all headers read from the .aff file, before
+  // this is called: headers added later are not in the index.
+  aff_build_flag_index(&affile->af_pref, &affile->af_pref_idx);
+  aff_build_flag_index(&affile->af_suff, &affile->af_suff_idx);
 
   vim_snprintf(IObuff, IOSIZE,
                _("Reading dictionary file %s..."), fname);
@@ -3386,17 +3547,41 @@ static int store_aff_word(spellinfo_T *spin, char *word, char *afflist, afffile_
   char pfx_pfxlist[MAXWLEN];
   size_t wordlen = strlen(word);
 
-  int todo = (int)ht->ht_used;
-  for (hashitem_T *hi = ht->ht_array; todo > 0 && retval == OK; hi++) {
-    if (!HASHITEM_EMPTY(hi)) {
-      todo--;
-      affheader_T *ah = HI2AH(hi);
+  // Only the affix headers with a flag in "afflist" are of interest: look
+  // them up by flag instead of checking every header in "ht".  "ht" is
+  // always &affile->af_suff or &affile->af_pref.
+  const garray_T *idx = ht == &affile->af_suff
+                        ? &affile->af_suff_idx : &affile->af_pref_idx;
+  assert(idx->ga_len == (int)ht->ht_used);
+  // Collect the flags in "afflist" and sort them, so that a flag listed more
+  // than once is handled once.  A flag takes at least one byte of "afflist",
+  // so there is room for all of them in "afffl".
+  unsigned *afffl = xmalloc(sizeof(unsigned) * (strlen(afflist) + 1));
+  int nflags = 0;
+  for (char *fp = afflist; *fp != NUL;) {
+    unsigned flag = aff_next_flag(affile->af_flagtype, &fp);
+    if (flag != 0) {
+      afffl[nflags++] = flag;
+    }
+  }
+  if (nflags > 1) {
+    qsort(afffl, (size_t)nflags, sizeof(unsigned), aff_flag_cmp);
+  }
 
-      // Check that the affix combines, if required, and that the word
-      // supports this affix.
-      if (((condit & CONDIT_COMB) == 0 || ah->ah_combine)
-          && flag_in_afflist(affile->af_flagtype, afflist,
-                             ah->ah_flag)) {
+  for (int fi = 0; fi < nflags && retval == OK; fi++) {
+    if (fi > 0 && afffl[fi] == afffl[fi - 1]) {
+      continue;
+    }
+    unsigned flag = afffl[fi];
+    for (int ii = aff_idx_first(idx, flag); ii < idx->ga_len && retval == OK; ii++) {
+      const affidx_T *ai = (const affidx_T *)idx->ga_data + ii;
+      if (ai->ai_flag != flag) {
+        break;
+      }
+      affheader_T *ah = ai->ai_ah;
+
+      // Check that the affix combines, if required.
+      if ((condit & CONDIT_COMB) == 0 || ah->ah_combine) {
         // Loop over all affix entries with this name.
         for (ae = ah->ah_first; ae != NULL; ae = ae->ae_next) {
           // Check the condition.  It's not logical to match case
@@ -3632,6 +3817,7 @@ static int store_aff_word(spellinfo_T *spin, char *word, char *afflist, afffile_
     }
   }
 
+  xfree(afffl);
   return retval;
 }
 
@@ -4280,7 +4466,7 @@ static int node_compress(spellinfo_T *spin, wordnode_T *node, hashtab_T *ht, int
   node->wn_u1.hashkey[5] = NUL;
 
   // Check for CTRL-C pressed now and then.
-  veryfast_breakcheck();
+  fast_breakcheck();
 
   return compressed;
 }
@@ -4873,8 +5059,7 @@ static void spell_make_sugfile(spellinfo_T *spin, char *wfname)
   // of the code for the soundfolding stuff.
   // It might have been done already by spell_reload_one().
   for (slang = first_lang; slang != NULL; slang = slang->sl_next) {
-    if (path_full_compare(wfname, slang->sl_fname, false, true)
-        == kEqualFiles) {
+    if (path_equal(wfname, slang->sl_fname, kPathCmpExpand)) {
       break;
     }
   }
@@ -4973,7 +5158,7 @@ static int sug_filltree(spellinfo_T *spin, slang_T *slang)
       }
 
       depth--;
-      line_breakcheck();
+      fast_breakcheck();
     } else {
       // Do one more byte at this node.
       idx_T n = arridx[depth] + curi[depth];
@@ -5006,7 +5191,7 @@ static int sug_filltree(spellinfo_T *spin, slang_T *slang)
           n++;
           curi[depth]++;
         }
-      } else {
+      } else if (depth < MAXWLEN - 1) {
         // Normal char, go one level deeper.
         tword[depth++] = (char)(uint8_t)c;
         arridx[depth] = idxs[n];
@@ -5230,6 +5415,9 @@ static void mkspell(int fcount, char **fnames, bool ascii, bool over_write, bool
   afffile_T *(afile[MAXREGIONS]);
   bool error = false;
   spellinfo_T spin;
+
+  // Only spell-file generation needs the derived 'mkspellmem' limits.
+  spell_check_msm(p_msm, true);
 
   CLEAR_FIELD(spin);
   spin.si_verbose = !added_word;
@@ -5683,7 +5871,7 @@ static void init_spellfile(void)
     (fname != NULL && strstr(path_tail(fname), ".ascii.") != NULL) ? "ascii" : spell_enc();
   vim_snprintf(buf + strlen(buf), buf_len - strlen(buf), ".%s.add", enc_suffix);
 
-  set_option_value_give_err(kOptSpellfile, CSTR_AS_OPTVAL(buf), OPT_LOCAL);
+  set_option_value_give_err(kOptSpellfile, CSTR_AS_OBJ(buf), OPT_LOCAL);
   xfree(buf);
 }
 

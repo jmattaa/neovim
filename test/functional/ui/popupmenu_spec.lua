@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local assert_alive = n.assert_alive
 local clear, feed = n.clear, n.feed
 local source = n.source
@@ -34,6 +35,48 @@ describe('ui/ext_popupmenu', function()
     { 'bar', '', '', '' },
     { 'spam', '', '', '' },
   }
+
+  it('conceal anchors agree for cached and recomputed cursor columns', function()
+    screen:try_resize(30, 6)
+    local ns = api.nvim_create_namespace('conceal_wrap_anchor')
+    for _, case in ipairs({
+      { suffix = 15, replacement = '', opts = '', row = 0, col = 25 },
+      { suffix = 15, replacement = '#', opts = '', row = 0, col = 26 },
+      { suffix = 30, replacement = '', opts = 'showbreak=>>', row = 1, col = 12 },
+      { suffix = 10, replacement = '', opts = 'number numberwidth=4', row = 0, col = 24 },
+      { prefix = 'a\t', suffix = 10, replacement = '', opts = '', row = 0, col = 18 },
+      { suffix = 15, replacement = '', opts = 'concealcursor=nv', row = 1, col = 1 },
+    }) do
+      for _, noinsert in ipairs({ false, true }) do
+        command('set wrap conceallevel=2 concealcursor=nvic nonumber showbreak=')
+        if case.opts ~= '' then
+          command(('set %s'):format(case.opts))
+        end
+        command(('set completeopt=menuone%s'):format(noinsert and ',noinsert,noselect' or ''))
+        api.nvim_buf_clear_namespace(0, ns, 0, -1)
+        local prefix = case.prefix or ('a'):rep(10)
+        api.nvim_buf_set_lines(0, 0, -1, true, {
+          prefix .. 'HIDDEN' .. ('b'):rep(case.suffix),
+        })
+        api.nvim_buf_set_extmark(0, ns, 0, #prefix, {
+          end_col = #prefix + 6,
+          conceal = case.replacement,
+        })
+        feed('ggA')
+        exec_lua(function()
+          vim.fn.complete(vim.fn.col('.'), { 'foo', 'foobar', 'foobaz' })
+        end)
+        screen:expect({
+          popupmenu = {
+            items = { { 'foo', '', '', '' }, { 'foobar', '', '', '' }, { 'foobaz', '', '', '' } },
+            pos = noinsert and -1 or 0,
+            anchor = { 1, case.row, case.col },
+          },
+        })
+        feed('<C-e><Esc>')
+      end
+    end
+  end)
 
   it('works', function()
     feed('o<C-r>=TestComplete()<CR>')
@@ -1100,6 +1143,116 @@ describe('builtin popupmenu', function()
           underline = true,
         },
       })
+    end)
+
+    -- oldtest: Test_pum_position_with_concealed_text()
+    it('position with fully concealed text', function()
+      screen:try_resize(55, 10)
+      exec([[
+        call setline(1, ['CONCEALED foobar', 'CONCEALED foo'])
+        syntax match Hidden /CONCEALED / conceal
+        setlocal conceallevel=3 concealcursor=nvic
+        set completeopt=menu,menuone
+      ]])
+      feed('2GA')
+      poke_eventloop()
+      feed('<C-X><C-N>')
+      if multigrid then
+        screen:expect({
+          float_pos = { [4] = { -1, 'NW', 2, 2, 0, false, 100, 1, 2, 0 } },
+        })
+      else
+        screen:expect([[
+          foobar                                                 |
+          foobar^                                                 |
+          {12:foobar         }{1:                                        }|
+          {1:~                                                      }|*6
+          {5:-- Keyword Local completion (^N^P) The only match}      |
+        ]])
+      end
+    end)
+
+    -- oldtest: Test_pum_position_with_concealed_match()
+    it('position with concealed text replacement char', function()
+      screen:try_resize(55, 10)
+      exec([[
+        call setline(1, ['XXX foobar', 'XXX foo'])
+        call matchadd('Conceal', 'XXX ', 10, -1, {'conceal': '+'})
+        setlocal conceallevel=2 concealcursor=nvic
+        set completeopt=menu,menuone
+      ]])
+      feed('2GA')
+      poke_eventloop()
+      feed('<C-X><C-N>')
+      if multigrid then
+        screen:expect({
+          float_pos = { [4] = { -1, 'NW', 2, 2, 0, false, 100, 1, 2, 0 } },
+        })
+      else
+        screen:expect([[
+          {14:+}foobar                                                |
+          {14:+}foobar^                                                |
+          {12: foobar         }{1:                                       }|
+          {1:~                                                      }|*6
+          {5:-- Keyword Local completion (^N^P) The only match}      |
+        ]])
+      end
+    end)
+
+    -- oldtest: Test_pum_position_with_concealed_rl()
+    it('position with concealed text and rightleft', function()
+      screen:try_resize(55, 10)
+      exec([[
+        set rightleft
+        call setline(1, ['CONCEALED foobar', 'CONCEALED foo'])
+        syntax match Hidden /CONCEALED / conceal
+        setlocal conceallevel=3 concealcursor=nvic
+        set completeopt=menu,menuone
+      ]])
+      feed('2GA')
+      poke_eventloop()
+      feed('<C-X><C-N>')
+      if multigrid then
+        screen:expect({
+          float_pos = { [4] = { -1, 'NW', 2, 2, 40, false, 100, 1, 2, 40 } },
+        })
+      else
+        screen:expect([[
+                                                           raboof|
+                                                          ^ raboof|
+          {1:                                        }{12:         raboof}|
+          {1:                                                      ~}|*6
+          {5:-- Keyword Local completion (^N^P) The only match}      |
+        ]])
+      end
+    end)
+
+    -- oldtest: Test_pum_position_with_concealed_wrap()
+    it('position with wrapped concealed text', function()
+      screen:try_resize(20, 10)
+      exec([[
+        call setline(1, ['foobar', 'aaaaaaaaaaaaaaaaaaaa CONCEALED foo'])
+        syntax match Hidden /CONCEALED / conceal
+        setlocal conceallevel=3 concealcursor=nvic
+        set completeopt=menu,menuone
+      ]])
+      feed('2GA')
+      poke_eventloop()
+      feed('<C-X><C-N>')
+      if multigrid then
+        screen:expect({
+          float_pos = { [4] = { -1, 'NW', 2, 3, 0, false, 100, 1, 3, 0 } },
+        })
+      else
+        screen:expect([[
+          foobar              |
+          aaaaaaaaaaaaaaaaaaaa|
+           foobar^             |
+          {12: foobar         }{1:    }|
+          {1:~                   }|*5
+          {5:-- The only match}   |
+        ]])
+      end
     end)
 
     it('with preview-window above', function()
@@ -2995,7 +3148,7 @@ describe('builtin popupmenu', function()
               occaecat cupidatat non proident, sunt in culpa            |
               qui officia deserunt mollit anim id est                   |
           ## grid 3
-            {5:-- Keyword Local completion (^N^P) }{6:match 1 of 9}             |
+            {5:-- INSERT --}                                                |
           ## grid 4
             Est eu^                                                      |
               Lorem ipsum dolor sit amet, consectetur                   |
@@ -3031,7 +3184,7 @@ describe('builtin popupmenu', function()
             occaecat cupidatat non proident, sunt in culpa            |
             qui officia deserunt mollit anim id est                   |
           {2:[No Name] [+]                                               }|
-          {5:-- Keyword Local completion (^N^P) }{6:match 1 of 9}             |
+          {5:-- INSERT --}                                                |
         ]])
       end
 
@@ -4418,17 +4571,12 @@ describe('builtin popupmenu', function()
           :sign definex^                   |
         ]])
 
-        -- When the popup is open, entering the cmdline window should close the popup
+        -- When the popup is open, entering cmdwin should close the popup.
         feed('<C-U>sign <Tab><C-F>')
-        screen:expect([[
-                                          |
-          {2:[No Name]                       }|
-          {1::}sign define                    |
-          {1::}sign defin^e                    |
-          {1:~                               }|*4
-          {3:[Command Line]                  }|
-          :sign define                    |
-        ]])
+        t.retry(nil, 2000, function()
+          eq(':', n.fn.getcmdwintype())
+        end)
+        eq(0, n.fn.pumvisible())
         feed(':q<CR>')
 
         -- After the last popup menu item, <C-N> should show the original string
@@ -8833,6 +8981,8 @@ describe('builtin popupmenu', function()
         ]])
         -- T1
         command('set cia=abbr,kind,menu')
+        -- A dry run must leave the popup columns in their current order.
+        api.nvim_set_option_value('completeitemalign', 'menu,kind,abbr', { dry_run = true })
         feed('S<C-X><C-O>')
         screen:expect([[
           foo^                           |

@@ -4,25 +4,31 @@
                             NVIM REFERENCE MANUAL
 
 
-Notable changes since Nvim 0.12                                 *news*
+==============================================================================
+Notable changes in Nvim 0.14                                    *news*
 
-For changes in the previous release, see |news-0.12|.
+For changes in the previous release, see |news-0.13|.
 
                                        Type |gO| to see the table of contents.
 
 ==============================================================================
-BREAKING CHANGES IN HEAD OR EXPERIMENTAL                    *news-breaking-dev*
+BREAKING CHANGES                                                *news-breaking*
 
-              ====== Remove this section before release. ======
+These changes may require adaptations in your config or plugins.
 
-The following changes to UNRELEASED features were made during the development
-cycle (Nvim HEAD, the "master" branch).
-
-EVENTS
+API
 
 • todo
 
-EXPERIMENTS
+DIAGNOSTICS
+
+• todo
+
+EDITOR
+
+• todo
+
+EVENTS
 
 • todo
 
@@ -32,15 +38,13 @@ LSP
 
 LUA
 
-• vim.pos, vim.range always require the `buf` parameter.
-• range.cursor() and range.to_cursor() are removed.
-  Use range.mark() and range.to_mark() instead.
-
-DIAGNOSTICS
-
 • todo
 
 OPTIONS
+
+• todo
+
+PLUGINS
 
 • todo
 
@@ -53,57 +57,6 @@ UI
 • todo
 
 VIMSCRIPT
-
-• todo
-
-
-==============================================================================
-BREAKING CHANGES                                                *news-breaking*
-
-These changes may require adaptations in your config or plugins.
-
-API
-
-• |nvim_create_autocmd()|, |nvim_exec_autocmds()| and |nvim_clear_autocmds()|
-  no longer treat an empty non-nil pattern as nil.
-• |nvim_clear_autocmds()| no longer treats an empty array event as nil.
-• |ui-messages| `msg_show.bufwrite` and `msg_show.completion` messages are now
-  `msg_show.progress` events.
-
-DIAGNOSTICS
-
-• `vim.diagnostic.Opts.Status.format` no longer accepts the table mapping
-  from severity to text. Use `vim.diagnostic.Opts.Signs.text` instead.
-
-EDITOR
-
-• On Windows, the |trust| db now stores paths with "/" slashes. This means the
-  trust store will be reset.
-• `stdpath("log")` moved to `stdpath("state")/logs`.
-
-EVENTS
-
-• |BufModifiedSet| has been removed. Use the |OptionSet| event with pattern
-  "modified" instead.
-
-LSP
-
-• `client.attached_buffers[buf]` now stores `languageId` string (was boolean).
-
-LUA
-
-• "standalone" Lua interpreter mode `nvim -ll` was removed. Use |-l| script
-  mode instead.
-
-OPTIONS
-
-• todo
-
-PLUGINS
-
-• todo
-
-TREESITTER
 
 • todo
 
@@ -114,35 +67,12 @@ The following new features were added.
 
 API
 
-• |nvim_buf_call()| and |nvim_win_call()| now preserve multiple return values.
-• |nvim_set_hl()| supports "font" key.
-• |nvim_open_win()| `zindex` controls whether the UI will use a dimmed cursor
-  shape when an unfocused float is on top of the cursor.
-• |nvim_echo()| distinguishes zero percent from omitted percent for Progress
-  events.
-• |nvim_create_user_command()| accepts `desc` for Vimscript commands.
-• Support for tabpage-local options ('cmdheight'):
-  • |gettabvar()|
-  • |gettabwinvar()|
-  • |nvim_get_option_info2()|
-  • |nvim_get_option_value()|
-  • |nvim_set_option_value()|
-• |nvim_buf_set_extmark()| `virt_lines_overflow` accepts "wrap" to enable
-  wrapping onto extra rows and "auto" which enables horizontal scrolling when
-  'nowrap' is set and wrapping when 'wrap' is set.
+• Scripts can distinguish "user edits" vs "automated edits". |undotree()|
+  entries have `source` and `chan` fields which indicate what caused the change.
 
 BUILD
 
-• Building using "zig build" requires zig 0.16.x.
-• zig build: "-Dcross" option was removed. Often cross-compilation is now
-  detected, so e.g. from a linux host: >
-   zig build -Dtarget=aarch64-macos
-<  will automatically compile a host Lua for use during build.
-• zig build: The new "-Dhost={target_string}" option can be used to override
-  the used host. Use "-Dhost=native" to force cross-compiling or "-Dhost="
-  (empty string) to assume that target binaries can run on the host during the
-  build process (e.g. if target is x86 on a x86_64 system, or if emulation set
-  up with binfmt or similar).
+• todo
 
 DEFAULTS
 
@@ -150,171 +80,102 @@ DEFAULTS
 
 DIAGNOSTICS
 
-• |vim.diagnostic.status()| uses the severity names defined by the `signs`
-  field of |vim.diagnostic.config()|, if any.
+• todo
 
 EDITOR
 
-• |:command-completion-customlist| can return a list of dictionaries with
-  kind/menu/info/abbr for the popup menu.
-• |gf| and |<cfile>| support `file://…` URIs.
-• |:log| opens log files.
-• |ZR| restarts Nvim (|:restart|).
-• |:uptime| displays uptime.
-• |:packupdate| and |:packdel| for managing |vim.pack|.
-• 'scrollback' is now also valid in |prompt-buffer| buffers to limit the
-  number of history lines kept above the prompt.
-• |v_al| and |v_il| text objects select the whole buffer and the current line
-  without leading or trailing white space.
+• Completion for |:find| and |:cd| now handles the "**N" depth limiter in
+  'path' and 'cdpath'.
 
 EVENTS
 
-• |:delmarks| now triggers the |MarkSet| autocommand with line==col==0, same
-  as |nvim_buf_del_mark()|
-• |TextPutPre| and |TextPutPost| are triggered before/after putting text.
-• |TabMoved| is triggered when tabs are reordered.
+• |TermRequest| also fires for OSC 52 (clipboard) sequences. |terminal-osc52|
 
 HIGHLIGHTS
 
-• `Dimmed` for text that should be de-emphasized.
-• |vim.hl.hl_op()| highlights text regions for |TextYankPost| and
-  |TextPutPost| events. It replaces the now deprecated `vim.hl.on_yank()`.
+• todo
 
 LSP
 
 • LSP capabilities:
-  • Completion supports `CompletionItem.preselect` if 'completeopt' has
-    "preselect". https://microsoft.github.io/language-server-protocol/specification/#completionClientCapabilities
-  • `textDocument/foldingRange` |vim.lsp.foldtext()| highlights collapsed text.
-    https://microsoft.github.io/language-server-protocol/specification/#textDocument_foldingRange
-• `:checkhealth vim.lsp` highlights the "current buffer".
-• |vim.lsp.buf.declaration()|, |vim.lsp.buf.definition()|,
-  |vim.lsp.buf.type_definition()|, and |vim.lsp.buf.implementation()|
-  now follows 'switchbuf'.
-• |vim.lsp.buf.declaration()|, |vim.lsp.buf.definition()|,
-  |vim.lsp.buf.type_definition()|, and |vim.lsp.buf.implementation()|
-  now supports passing arbitrary positions.
-• Support for nested snippets.
+  • `textDocument/foo` …
+    https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeLens
+  • `textDocument/bar` …
+    https://microsoft.github.io/language-server-protocol/specification/#textDocument_colorPresentation
+• todo
 
 LUA
 
-• |vim.ui.img| can display images. Use `:checkhealth img` to confirm your
-  terminal supports it.
-• |vim.net.request()| can specify custom headers by passing `opts.headers`.
-• |vim.net.request()| can now accept  `method` param overload for multiple HTTP methods.
-• |writefile()| treats Lua strings as "blob", so it can be used to write
-  binary data.
-• |vim.filetype.inspect()| returns a copy of the internal tables used for
-  filetype detection.
-• Added `__eq` metamethod to |vim.VersionRange|. 2 distinct but representing
-  the same range instances now compare equal.
-• Documentation for |vim.fn| now points to preferred Lua alternatives when
-  available.
-• |vim.list.unique()| and |vim.list.bisect()| now support passing a string
-  as a shorthand of a `key`
-• |vim.isnil()| tests if a value is `nil` or |vim.NIL|.
-• |vim.nonnil()| returns the first argument which is not nil.
-• |vim.npcall()| calls the function `fn` in protected-mode like |pcall()|,
-  but returns `nil` on error.
-• |vim.pos| can now convert between positions and buffer offsets.
-• |vim.pos| and |vim.range| can now convert between mark positions.
-• |vim.ui.input()| now allows setting input scope.
-• |vim.log| provides a logging interface.
-• |vim.pack.get()| output includes revision of a pending update.
-• |vim.pack.get()| can fetch new updates before computing the output.
+• todo
 
 OPTIONS
 
-• 'ttyfast' can be disabled during startup by setting |$NVIM_NOTTYFAST|.
-• 'scrolloffpad' allows vertically centering cursor at the end of file.
-• 'shortmess' flag |shm-u| silences undo/redo messages.
-• 'statusline' supports |stl-%0{| to insert the expression result verbatim.
-• 'winpinned' prevents window from closing unless specifically targeted.
+• todo
 
 PERFORMANCE
 
-• |treesitter-highlight| performance on large injection-heavy files improves
-  by 50% to 100% by reusing edited child-tree ranges.
-• Nvim architecture allows pure-Lua implementations of some `vim.fn`
-  functions, which skips the Vimscript <=> Lua "bridge" (no data
-  conversion/marshalling) entirely, if the `vim.fn` function is called from
-  Lua.
-• Internal LSP data is cleared using `table.clear`, which reduces GC and
-  memory reallocation during each data reset.
-• RPC client avoids string allocations when parsing Content-Length messages.
+• |vim.hl.range()| is faster when called many times, as it no longer switches
+  context.
+• Diagnostic highlights update faster when editing with multiple cursors.
 
 PLUGINS
 
-• provider: add bun support for Node.js plugins
+• todo
 
-STARTUP
+LIFECYCLE
 
 • todo
 
 TERMINAL
 
-• todo
+• |:terminal| is now built on libghostty-vt instead of libvterm. Scrollback
+  lines reflow/wrap to the window dimensions.
+• |:terminal| forwards the Super modifier (|<D-|) to child processes.
+• |:terminal| supports in-band resize notifications (mode 2048).
 
 TREESITTER
 
-• |v_]N| |v_[N| expand selection to sibling treesitter node.
-• |treesitter-highlight-conceal| can be removed by adding a `@noconceal`
-  capture.
-• |vim.treesitter.select()| starts or adjusts a visual selection at cursor,
-  based on tree nodes.
+• |Query:iter_matches()| supports specifying starting and ending columns.
 
 TUI
 
-• The TUI will re-query the terminal's background color when resuming from
-  a suspended state, and Nvim will update 'background' accordingly.
-• User can override the builtin "terminfo" via |$NVIM_TERMDEFS|. This is
-  similar to Vim's |t_xx| options.
+• todo
 
 UI
 
-• |:checkhealth| shows filewatcher info in the Performance section.
-• These builtin "picker" menus delegate to |vim.ui.select()|:
-  • :browse oldfiles
-  • |:recover|
-  • |:tselect|
-  • |z=| (spell suggest)
+• todo
 
 VIMSCRIPT
 
-• |v:exitreason| is set before |QuitPre|.
-• |v:starttime| is the process start time (nanoseconds since UNIX epoch).
-• |v:useractive| indicates user activity.
-• |serverlist()| with `info=true` returns details for each server (own + peers).
+• |sha256()| can be called from |api-fast| context (e.g. |vim.uv| callbacks).
 
 ==============================================================================
 CHANGED FEATURES                                                 *news-changed*
 
 These existing features changed their behavior.
 
-• `nvim_exec_autocmds({buf=…})` runs in the context of the target buffer.
-• |OptionSet| is no longer triggered during startup by automatic
-  |'background'| detection.
-• |:Open| with no arguments uses the current file.
-• The "buffer" key was renamed to "buf" in these functions (but the old name
-  "buffer" is still accepted, for backwards compatibility):
-  • |nvim_clear_autocmds()|
-  • |nvim_create_autocmd()|
-  • |nvim_exec_autocmds()|
-  • |nvim_get_autocmds()|
-• |vim.keymap.set()| and |vim.keymap.del()| accept a list of strings for `lhs`.
+• |:terminal| uses libghostty's default palette (ANSI colors), and colors
+  16–255 now match xterm's. This affects RGB UIs ('termguicolors'); set
+  `g:terminal_color_x` to override. |terminal-colors|
+• |:terminal| programs that reset the cursor style (DECSCUSR 0) get the "t:"
+  cursor specified by 'guicursor' instead of a blinking block.
+• |:verbose| shows "Last set from API client" for settings and definitions
+  invoked by non-UI |RPC|, e.g. by |nvim_command()| or |nvim_exec_lua()|.
 
 ==============================================================================
 REMOVED FEATURES                                                 *news-removed*
 
 These deprecated features were removed.
 
-• |vim.lsp.buf.declaration()|, |vim.lsp.buf.definition()|,
-  |vim.lsp.buf.type_definition()|, and |vim.lsp.buf.implementation()|
-  no longer accept the `reuse_win` option.
+• |vim.diagnostic.JumpOpts| fields "win_id" and "cursor_position". Use
+  "winid" and "pos" instead.
+• Calling |vim.lsp.Client| methods with "." (`client.stop()`). Use ":"
+  (`client:stop()`) instead.
+• vim.lsp.log.should_log(). Use |vim.lsp.log.set_format_func()| instead.
 
 ==============================================================================
 DEPRECATIONS                                                *news-deprecations*
 
-See |deprecated-0.13|.
+See |deprecated-0.14|.
 
  vim:tw=78:ts=8:sw=2:et:ft=help:norl:

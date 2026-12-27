@@ -2,6 +2,7 @@ local t = require('test.testutil')
 local n = require('test.functional.testnvim')()
 local Screen = require('test.functional.ui.screen')
 
+local describe, it, before_each = t.describe, t.it, t.before_each
 local set_session, clear, assert_alive = n.set_session, n.clear, n.assert_alive
 local feed, command = n.feed, n.command
 local exec, exec_lua = n.exec, n.exec_lua
@@ -365,7 +366,7 @@ local function screen_tests(linegrid)
         0123^456                                              |
         789                                                  |
         {1:~                                                    }|*11
-                                           1,5           All |
+                                           1,5            All|
       ]])
     end)
   end)
@@ -666,6 +667,33 @@ local function screen_tests(linegrid)
         resize      |
         :ls^         |
       ]])
+    end)
+
+    it('fits the windows after shrinking #41860', function()
+      local function wins()
+        return exec_lua(function()
+          return vim.tbl_map(function(w)
+            return { vim.api.nvim_win_get_position(w)[2], vim.api.nvim_win_get_width(w) }
+          end, vim.api.nvim_tabpage_list_wins(0))
+        end)
+      end
+      -- A 'winfixwidth' window in a nested frame keeps its width: the other windows shrink.
+      screen:try_resize(200, 10)
+      exec([[
+        botright vnew | vertical resize 133
+        belowright new | wincmd k
+        vsplit | setlocal winfixwidth | vertical resize 60
+      ]])
+      eq({ { 0, 66 }, { 67, 60 }, { 128, 72 }, { 67, 133 } }, wins())
+      screen:try_resize(100, 10)
+      eq({ { 0, 37 }, { 38, 60 }, { 99, 1 }, { 38, 62 } }, wins())
+
+      -- Not narrower than the windows ('winminwidth').
+      command('only | set winwidth=40 winminwidth=40 | vsplit')
+      screen:try_resize(25, 10)
+      eq(81, api.nvim_get_option_value('columns', {}))
+      eq({ { 0, 40 }, { 41, 40 } }, wins())
+      assert_alive()
     end)
 
     it('VimResized autocommand does not cause invalid UI events #20692 #20759', function()

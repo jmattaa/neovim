@@ -30,11 +30,11 @@
 #include "nvim/ex_getln.h"
 #include "nvim/garray.h"
 #include "nvim/garray_defs.h"
-#include "nvim/getchar.h"
-#include "nvim/getchar_defs.h"
 #include "nvim/gettext_defs.h"
 #include "nvim/globals.h"
 #include "nvim/hashtab.h"
+#include "nvim/input.h"
+#include "nvim/input_defs.h"
 #include "nvim/insexpand.h"
 #include "nvim/keycodes.h"
 #include "nvim/lua/executor.h"
@@ -83,6 +83,8 @@ static const char *e_funcref = N_("E718: Funcref required");
 static const char *e_nofunc = N_("E130: Unknown function: %s");
 static const char e_function_list_was_modified[]
   = N_("E454: Function list was modified");
+static const char e_too_many_arguments_for_function_str_2[]
+  = N_("E740: Too many arguments for function %s");
 static const char e_function_nesting_too_deep[]
   = N_("E1058: Function nesting too deep");
 static const char e_no_white_space_allowed_before_str_str[]
@@ -582,7 +584,7 @@ int get_func_tv(const char *name, int len, typval_T *rettv, char **arg, evalarg_
     funcargs.ga_len -= i;
   } else if (!aborting() && evaluate) {
     if (argcount == MAX_FUNC_ARGS) {
-      emsg_funcname(N_("E740: Too many arguments for function %s"), name);
+      emsg_funcname(e_too_many_arguments_for_function_str_2, name);
     } else {
       emsg_funcname(N_("E116: Invalid arguments for function %s"), name);
     }
@@ -1009,7 +1011,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
   proftime_T call_start;
   bool started_profiling = false;
   bool did_save_redo = false;
-  save_redo_T save_redo;
+  RedoState save_redo;
   ESTACK_CHECK_DECLARATION;
 
   // If depth of calling is getting too high, don't execute the function
@@ -1023,7 +1025,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
   // Save search patterns and redo buffer.
   save_search_patterns();
   if (!ins_compl_active()) {
-    saveRedobuff(&save_redo);
+    save_redobuff(&save_redo);
     did_save_redo = true;
   }
   fp->uf_calls++;
@@ -1204,7 +1206,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
           if (tofree != NULL) {
             char *s = tofree;
             char buf[MSG_BUF_LEN];
-            if (vim_strsize(s) > MSG_BUF_CLEN) {
+            if (mb_string2cells(s) > MSG_BUF_CLEN) {
               trunc_string(s, buf, MSG_BUF_CLEN, sizeof(buf));
               s = buf;
             }
@@ -1320,7 +1322,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
       char *tofree = s;
       emsg_off--;
       if (s != NULL) {
-        if (vim_strsize(s) > MSG_BUF_CLEN) {
+        if (mb_string2cells(s) > MSG_BUF_CLEN) {
           trunc_string(s, buf, MSG_BUF_CLEN, MSG_BUF_LEN);
           s = buf;
         }
@@ -1368,7 +1370,7 @@ void call_user_func(ufunc_T *fp, int argcount, typval_T *argvars, typval_T *rett
   }
   // restore search patterns and redo buffer
   if (did_save_redo) {
-    restoreRedobuff(&save_redo);
+    restore_redobuff(&save_redo);
   }
   restore_search_patterns();
 }
@@ -1407,7 +1409,7 @@ static int call_user_func_check(ufunc_T *fp, int argcount, typval_T *argvars, ty
   FUNC_ATTR_NONNULL_ARG(1, 3, 4, 5)
 {
   if (fp->uf_flags & FC_LUAREF) {
-    return typval_exec_lua_callable(fp->uf_luaref, argcount, argvars, rettv);
+    return nlua_exec_typval_callable(fp->uf_luaref, argcount, argvars, rettv);
   }
 
   if ((fp->uf_flags & FC_RANGE) && funcexe->fe_doesrange != NULL) {
@@ -1741,7 +1743,7 @@ int call_func(const char *funcname, int len, typval_T *rettv, int argcount_in, t
       if (len > 0) {
         error = FCERR_NONE;
         argv_add_base(funcexe->fe_basetv, &argvars, &argcount, argv, &argv_base);
-        nlua_call_typval(funcname, (size_t)len, argvars, argcount, rettv);
+        nlua_call_vlua(funcname, (size_t)len, argvars, argcount, rettv);
       } else {
         // v:lua was called directly; show its name in the emsg
         XFREE_CLEAR(name);
@@ -1827,7 +1829,7 @@ int call_simple_luafunc(const char *funcname, size_t len, typval_T *rettv)
 
   typval_T argvars[1];
   argvars[0].v_type = VAR_UNKNOWN;
-  nlua_call_typval(funcname, len, argvars, 0, rettv);
+  nlua_call_vlua(funcname, len, argvars, 0, rettv);
   return OK;
 }
 
@@ -2510,15 +2512,14 @@ static int get_function_body(exarg_T *eap, garray_T *newlines, char *line_arg_in
         }
       }
 
+      p = skip_range(p, NULL);
+
       // Check for ":append", ":change", ":insert".
-      char *const tp = p = skip_range(p, NULL);
-      if ((checkforcmd(&p, "append", 1)
-           || checkforcmd(&p, "change", 1)
-           || checkforcmd(&p, "insert", 1))
-          && (*p == '!' || *p == '|' || ascii_iswhite_nl_or_nul(*p))) {
+      arg = p;
+      if ((checkforcmd(&arg, "append", 1)
+           || checkforcmd(&arg, "change", 1)
+           || checkforcmd(&arg, "insert", 1))) {
         skip_until = xmemdupz(".", 1);
-      } else {
-        p = tp;
       }
 
       // heredoc: Check for ":python <<EOF", ":lua <<EOF", etc.
@@ -2917,7 +2918,7 @@ void ex_function(exarg_T *eap)
         p = vim_strchr(scriptname, '/');
         int plen = (int)strlen(p);
         int slen = (int)strlen(SOURCING_NAME);
-        if (slen > plen && path_fnamecmp(p, SOURCING_NAME + slen - plen) == 0) {
+        if (slen > plen && path_equal(p, SOURCING_NAME + slen - plen, kPathCmpLiteral)) {
           j = OK;
         }
         xfree(scriptname);
@@ -2935,11 +2936,14 @@ void ex_function(exarg_T *eap)
     fp = alloc_ufunc(name, namelen);
 
     if (fudi.fd_dict != NULL) {
+      char *func_name = xmemdupz(name, namelen);
+
       if (fudi.fd_di == NULL) {
         // Add new dict entry
         fudi.fd_di = tv_dict_item_alloc(fudi.fd_newkey);
         if (tv_dict_add(fudi.fd_dict, fudi.fd_di) == FAIL) {
           xfree(fudi.fd_di);
+          xfree(func_name);
           XFREE_CLEAR(fp);
           goto erret;
         }
@@ -2948,7 +2952,7 @@ void ex_function(exarg_T *eap)
         tv_clear(&fudi.fd_di->di_tv);
       }
       fudi.fd_di->di_tv.v_type = VAR_FUNC;
-      fudi.fd_di->di_tv.vval.v_string = xmemdupz(name, namelen);
+      fudi.fd_di->di_tv.vval.v_string = func_name;
 
       // behave like "dict" was used
       flags |= FC_DICT;
@@ -3275,7 +3279,7 @@ static inline bool fc_referenced(const funccall_T *const fc)
 
 /// @return true if items in "fc" do not have "copyID".  That means they are not
 /// referenced from anywhere that is in use.
-static bool can_free_funccal(funccall_T *fc, int copyID)
+static bool can_free_funccal(funccall_T *fc, int64_t copyID)
 {
   return fc->fc_l_varlist.lv_copyID != copyID
          && fc->fc_l_vars.dv_copyID != copyID
@@ -3414,7 +3418,11 @@ static int ex_defer_inner(char *name, char **arg, const partial_T *const partial
       }
     }
   }
-  int r = get_func_arguments(arg, evalarg, false, argvars + partial_argc, &argcount);
+  int r = get_func_arguments(arg, evalarg, partial_argc,
+                             argvars + partial_argc, &argcount);
+  if (r == FAIL && argcount == MAX_FUNC_ARGS - partial_argc && !aborting()) {
+    emsg_funcname(e_too_many_arguments_for_function_str_2, name);
+  }
   argcount += partial_argc;
 
   if (r == OK) {
@@ -3848,18 +3856,20 @@ void make_partial(dict_T *const selfdict, typval_T *const rettv)
       // be referenced elsewhere.
       if (ret_pt->pt_name != NULL) {
         pt->pt_name = xstrdup(ret_pt->pt_name);
+      }
+      if (ret_pt->pt_argc > 0) {
+        size_t arg_size = sizeof(typval_T) * (size_t)ret_pt->pt_argc;
+        pt->pt_argv = (typval_T *)xmalloc(arg_size);
+      }
+      if (pt->pt_name != NULL) {
         func_ref(pt->pt_name);
       } else {
         pt->pt_func = ret_pt->pt_func;
         func_ptr_ref(pt->pt_func);
       }
-      if (ret_pt->pt_argc > 0) {
-        size_t arg_size = sizeof(typval_T) * (size_t)ret_pt->pt_argc;
-        pt->pt_argv = (typval_T *)xmalloc(arg_size);
-        pt->pt_argc = ret_pt->pt_argc;
-        for (int i = 0; i < pt->pt_argc; i++) {
-          tv_copy(&ret_pt->pt_argv[i], &pt->pt_argv[i]);
-        }
+      pt->pt_argc = ret_pt->pt_argc;
+      for (int i = 0; i < pt->pt_argc; i++) {
+        tv_copy(&ret_pt->pt_argv[i], &pt->pt_argv[i]);
       }
       partial_unref(ret_pt);
     }
@@ -3898,7 +3908,7 @@ int current_func_returned(void)
   return current_funccal->fc_returned;
 }
 
-bool free_unref_funccal(int copyID, int testing)
+bool free_unref_funccal(int64_t copyID, int testing)
 {
   bool did_free = false;
   bool did_free_funccal = false;
@@ -3941,14 +3951,29 @@ funccall_T *get_funccal(void)
   return funccal;
 }
 
+/// Get the function call environment to use for the l: and a: variables, based
+/// on the backtrace debug level.
+/// Returns NULL if there is no current funccal.
+static funccall_T *get_funccal_for_vars(void)
+{
+  funccall_T *funccal = NULL;
+
+  if (current_funccal == NULL) {
+    return NULL;
+  }
+  funccal = get_funccal();
+  if (funccal == NULL || funccal->fc_l_vars.dv_refcount == 0) {
+    return NULL;
+  }
+  return funccal;
+}
+
 /// @return  dict used for local variables in the current funccal or
 ///          NULL if there is no current funccal.
 dict_T *get_funccal_local_dict(void)
 {
-  if (current_funccal == NULL || current_funccal->fc_l_vars.dv_refcount == 0) {
-    return NULL;
-  }
-  return &get_funccal()->fc_l_vars;
+  funccall_T *funccal = get_funccal_for_vars();
+  return funccal == NULL ? NULL : &funccal->fc_l_vars;
 }
 
 /// @return  hashtable used for local variables in the current funccal or
@@ -3963,20 +3988,16 @@ hashtab_T *get_funccal_local_ht(void)
 ///           NULL if there is no current funccal.
 dictitem_T *get_funccal_local_var(void)
 {
-  if (current_funccal == NULL || current_funccal->fc_l_vars.dv_refcount == 0) {
-    return NULL;
-  }
-  return (dictitem_T *)&get_funccal()->fc_l_vars_var;
+  funccall_T *funccal = get_funccal_for_vars();
+  return funccal == NULL ? NULL : (dictitem_T *)&funccal->fc_l_vars_var;
 }
 
 /// @return  the dict used for argument in the current funccal or
 ///          NULL if there is no current funccal.
 dict_T *get_funccal_args_dict(void)
 {
-  if (current_funccal == NULL || current_funccal->fc_l_vars.dv_refcount == 0) {
-    return NULL;
-  }
-  return &get_funccal()->fc_l_avars;
+  funccall_T *funccal = get_funccal_for_vars();
+  return funccal == NULL ? NULL : &funccal->fc_l_avars;
 }
 
 /// @return  the hashtable used for argument in the current funccal or
@@ -3991,10 +4012,8 @@ hashtab_T *get_funccal_args_ht(void)
 ///          NULL if there is no current funccal.
 dictitem_T *get_funccal_args_var(void)
 {
-  if (current_funccal == NULL || current_funccal->fc_l_vars.dv_refcount == 0) {
-    return NULL;
-  }
-  return (dictitem_T *)&get_funccal()->fc_l_avars_var;
+  funccall_T *funccal = get_funccal_for_vars();
+  return funccal == NULL ? NULL : (dictitem_T *)&funccal->fc_l_avars_var;
 }
 
 /// List function variables, if there is a function.
@@ -4082,7 +4101,7 @@ dictitem_T *find_var_in_scoped_ht(const char *name, const size_t namelen, int no
 }
 
 /// Set "copyID + 1" in previous_funccal and callers.
-bool set_ref_in_previous_funccal(int copyID)
+bool set_ref_in_previous_funccal(int64_t copyID)
 {
   for (funccall_T *fc = previous_funccal; fc != NULL;
        fc = fc->fc_caller) {
@@ -4096,13 +4115,29 @@ bool set_ref_in_previous_funccal(int copyID)
   return false;
 }
 
-static bool set_ref_in_funccal(funccall_T *fc, int copyID)
+/// Set "copyID" in the arguments of the deferred functions of "fc".
+/// Returns true if setting references failed somehow.
+static bool set_ref_in_defer(funccall_T *fc, int64_t copyID)
+{
+  for (int idx = 0; idx < fc->fc_defer.ga_len; idx++) {
+    defer_T *dr = ((defer_T *)fc->fc_defer.ga_data) + idx;
+    for (int i = 0; i < dr->dr_argcount; i++) {
+      if (set_ref_in_item(&dr->dr_argvars[i], copyID, NULL, NULL)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool set_ref_in_funccal(funccall_T *fc, int64_t copyID)
 {
   if (fc->fc_copyID != copyID) {
     fc->fc_copyID = copyID;
     if (set_ref_in_ht(&fc->fc_l_vars.dv_hashtab, copyID, NULL)
         || set_ref_in_ht(&fc->fc_l_avars.dv_hashtab, copyID, NULL)
         || set_ref_in_list_items(&fc->fc_l_varlist, copyID, NULL)
+        || set_ref_in_defer(fc, copyID)
         || set_ref_in_func(NULL, fc->fc_func, copyID)) {
       return true;
     }
@@ -4111,7 +4146,7 @@ static bool set_ref_in_funccal(funccall_T *fc, int copyID)
 }
 
 /// Set "copyID" in all local vars and arguments in the call stack.
-bool set_ref_in_call_stack(int copyID)
+bool set_ref_in_call_stack(int64_t copyID)
 {
   for (funccall_T *fc = current_funccal; fc != NULL;
        fc = fc->fc_caller) {
@@ -4135,7 +4170,7 @@ bool set_ref_in_call_stack(int copyID)
 }
 
 /// Set "copyID" in all functions available by name.
-bool set_ref_in_functions(int copyID)
+bool set_ref_in_functions(int64_t copyID)
 {
   int todo = (int)func_hashtab.ht_used;
   for (hashitem_T *hi = func_hashtab.ht_array; todo > 0 && !got_int; hi++) {
@@ -4152,7 +4187,7 @@ bool set_ref_in_functions(int copyID)
 }
 
 /// Set "copyID" in all function arguments.
-bool set_ref_in_func_args(int copyID)
+bool set_ref_in_func_args(int64_t copyID)
 {
   for (int i = 0; i < funcargs.ga_len; i++) {
     if (set_ref_in_item(((typval_T **)funcargs.ga_data)[i],
@@ -4168,7 +4203,7 @@ bool set_ref_in_func_args(int copyID)
 /// "ht_stack" is used to add hashtabs to be marked.  Can be NULL.
 ///
 /// @return  true if setting references failed somehow.
-bool set_ref_in_func(char *name, ufunc_T *fp_in, int copyID)
+bool set_ref_in_func(char *name, ufunc_T *fp_in, int64_t copyID)
 {
   ufunc_T *fp = fp_in;
   int error = FCERR_NONE;

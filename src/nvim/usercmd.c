@@ -246,15 +246,15 @@ const char *set_context_in_user_cmd(expand_T *xp, const char *arg_in)
 
       // For the -complete, -nargs and -addr attributes, we complete
       // their arguments as well.
-      if (STRNICMP(arg, "complete", p - arg) == 0) {
+      if (STRNICMP(arg, "complete", (size_t)(p - arg)) == 0) {
         xp->xp_context = EXPAND_USER_COMPLETE;
         xp->xp_pattern = (char *)p + 1;
         return NULL;
-      } else if (STRNICMP(arg, "nargs", p - arg) == 0) {
+      } else if (STRNICMP(arg, "nargs", (size_t)(p - arg)) == 0) {
         xp->xp_context = EXPAND_USER_NARGS;
         xp->xp_pattern = (char *)p + 1;
         return NULL;
-      } else if (STRNICMP(arg, "addr", p - arg) == 0) {
+      } else if (STRNICMP(arg, "addr", (size_t)(p - arg)) == 0) {
         xp->xp_context = EXPAND_USER_ADDR_TYPE;
         xp->xp_pattern = (char *)p + 1;
         return NULL;
@@ -613,7 +613,7 @@ static void uc_list(char *name, size_t name_len)
       msg_outtrans(IObuff, 0, false);
 
       if (cmd->uc_luaref != LUA_NOREF) {
-        char *fn = nlua_funcref_str(cmd->uc_luaref, NULL);
+        char *fn = nlua_funcref_str(cmd->uc_luaref, NULL, true);
         msg_puts_hl(fn, HLF_8, false);
         xfree(fn);
         // put the description on a new line
@@ -1669,14 +1669,22 @@ int do_ucmd(exarg_T *eap, bool preview)
     cmd = USER_CMD_GA(&prevwin_curwin()->w_buffer->b_ucmds, eap->useridx);
   }
 
-  if (preview) {
-    assert(cmd->uc_preview_luaref > 0);
-    return nlua_do_ucmd(cmd, eap, true);
+  sctx_T save_current_sctx;
+  bool restore_current_sctx = false;
+  if ((cmd->uc_argt & EX_KEEPSCRIPT) == 0) {
+    restore_current_sctx = true;
+    save_current_sctx = current_sctx;
+    current_sctx.sc_sid = cmd->uc_script_ctx.sc_sid;
+    current_sctx.sc_chan = cmd->uc_script_ctx.sc_chan;
   }
 
-  if (cmd->uc_luaref > 0) {
-    nlua_do_ucmd(cmd, eap, false);
-    return 0;
+  if (preview || cmd->uc_luaref > 0) {
+    assert(!preview || cmd->uc_preview_luaref > 0);
+    int ret = nlua_do_ucmd(cmd, eap, preview);
+    if (restore_current_sctx) {
+      current_sctx = save_current_sctx;
+    }
+    return preview ? ret : 0;
   }
 
   // Replace <> in the command by the arguments.
@@ -1753,13 +1761,6 @@ int do_ucmd(exarg_T *eap, bool preview)
     buf = xmalloc(totlen + 1);
   }
 
-  sctx_T save_current_sctx;
-  bool restore_current_sctx = false;
-  if ((cmd->uc_argt & EX_KEEPSCRIPT) == 0) {
-    restore_current_sctx = true;
-    save_current_sctx = current_sctx;
-    current_sctx.sc_sid = cmd->uc_script_ctx.sc_sid;
-  }
   do_cmdline(buf, eap->ea_getline, eap->cookie,
              DOCMD_VERBOSE|DOCMD_NOWAIT|DOCMD_KEYTYPED);
 
