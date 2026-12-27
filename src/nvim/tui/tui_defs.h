@@ -2,6 +2,13 @@
 
 typedef struct TUIData TUIData;
 
+/// OSC 66 text-sizing parameters for a cell. Natural width (w=0) is always
+/// used; vertical/horizontal alignment is centered for fractional scaling.
+typedef struct {
+  int s;        ///< 1..7: vertical scale in terminal rows.
+  int n, d;     ///< Fractional scale n/d (<1), or d == 0 when integral.
+} KittySizing;
+
 typedef enum {
   kTermModeLeftAndRightMargins = 69,
   kTermModeMouseButtonEvent = 1002,

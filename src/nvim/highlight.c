@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <lauxlib.h>
+#include <math.h>
 #include <string.h>
 
 #include "nvim/api/keysets_defs.h"
@@ -1254,7 +1255,8 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
     font = (str.size > 0 && STRICMP(str.data, "NONE") != 0) ? hl_add_font_idx(str.data) : -1;
   }
   hlattrs.font = font;
-  if (HAS_KEY_X(dict, fontsize)) {
+  if (HAS_KEY_X(dict, fontsize) && isfinite(dict->fontsize)
+      && dict->fontsize > 0.0 && dict->fontsize <= 7.0) {
     fontsize = dict->fontsize;
   }
   hlattrs.fontsize = fontsize;

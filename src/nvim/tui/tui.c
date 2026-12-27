@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,7 +25,6 @@
 #include "nvim/event/stream.h"
 #include "nvim/globals.h"
 #include "nvim/grid.h"
-#include "nvim/highlight.h"
 #include "nvim/highlight_defs.h"
 #include "nvim/log.h"
 #include "nvim/lua/executor.h"
@@ -874,6 +874,17 @@ static bool attrs_differ(TUIData *tui, int id1, int id2, bool rgb)
   }
 }
 
+/// Terminate an active OSC 8 hyperlink before emitting another OSC or moving
+/// the cursor; OSC sequences cannot be nested.
+static void close_osc8(TUIData *tui)
+{
+  if (tui->url >= 0) {
+    out(tui, S_LEN("\x1b]8;;\x1b\\"));
+    tui->url = -1;
+    tui->print_attr_id = -1;  // force SGR re-emission on the next cell
+  }
+}
+
 static void update_attrs(TUIData *tui, int attr_id)
 {
   if (!attrs_differ(tui, attr_id, tui->print_attr_id, tui->rgb)) {
@@ -1062,6 +1073,34 @@ static void update_attrs(TUIData *tui, int attr_id)
                         && !has_any_underline && !strikethrough && (tui->bce || bg == -1);
 }
 
+/// Convert highlight `fontsize` (scale relative to base font) to OSC 66
+/// parameters with natural width (w=0). Returns false for unset/normal sizes.
+static bool kitty_sizing(double fontsize, KittySizing *ks)
+{
+  if (!isfinite(fontsize) || fontsize <= 0.0 || fabs(fontsize - 1.0) < 1e-4) {
+    return false;
+  }
+
+  const int s = MIN(MAX((int)ceil(fontsize - 1e-9), 1), 7);
+  const double frac = MIN(fontsize / s, 1.0);
+  int n = 0, d = 0;
+  if (frac < 1.0 - 1e-4) {
+    // Best rational approximation n/d < 1 with d <= 15.
+    double best_err = 1.0;
+    for (int den = 2; den <= 15; den++) {
+      int num = MIN(MAX((int)(frac * den + 0.5), 1), den - 1);
+      double err = fabs((double)num / den - frac);
+      if (err < best_err) {
+        best_err = err;
+        n = num;
+        d = den;
+      }
+    }
+  }
+  *ks = (KittySizing){ .s = s, .n = n, .d = d };
+  return true;
+}
+
 static void final_column_wrap(TUIData *tui)
 {
   UGrid *grid = &tui->grid;
@@ -1070,6 +1109,31 @@ static void final_column_wrap(TUIData *tui)
     if (grid->row < MIN(tui->height, grid->height - 1)) {
       grid->row++;
     }
+  }
+}
+
+/// Print one cell wrapped in OSC 66 using natural width (w=0).
+static void print_kitty_sized_cell(TUIData *tui, const char *text, KittySizing ks)
+{
+  size_t len = strlen(text);
+  // Escape-code-safe UTF-8: OSC payloads must not contain C0/DEL/C1 controls.
+  for (size_t i = 0; i < len; i++) {
+    uint8_t c = (uint8_t)text[i];
+    if (c <= 0x1f || c == 0x7f || (c >= 0x80 && c <= 0x9f)) {
+      out(tui, text, len);
+      return;
+    }
+  }
+
+  close_osc8(tui);
+  // A single out_printf() keeps the whole OSC together: a mid-OSC flush would
+  // inject cursor hide/show sequences into the payload.
+  const size_t limit = 64 + len;
+  if (ks.d != 0) {
+    out_printf(tui, limit, "\x1b]66;s=%d:n=%d:d=%d:v=2:h=2;%s\a",
+               ks.s, ks.n, ks.d, text);
+  } else {
+    out_printf(tui, limit, "\x1b]66;s=%d;%s\a", ks.s, text);
   }
 }
 
@@ -1084,11 +1148,10 @@ static void print_cell(TUIData *tui, char *buf, sattr_T attr)
     final_column_wrap(tui);
   }
   update_attrs(tui, attr);
-  HlAttrs attrs = kv_A(tui->attrs, (size_t)attr);
-  if (tui->kitty_text_sizing && attrs.fontsize != -1) {
-    out_printf(tui, 128, "\x1b]66;%f;", attrs.fontsize);
-    out(tui, buf, strlen(buf));
-    out(tui, S_LEN("\a"));
+  KittySizing ks;
+  if (tui->kitty_text_sizing
+      && kitty_sizing(get_attrs(tui, attr).fontsize, &ks)) {
+    print_kitty_sized_cell(tui, buf, ks);
   } else {
     out(tui, buf, strlen(buf));
   }
@@ -1139,12 +1202,8 @@ static void cursor_goto(TUIData *tui, int row, int col)
     return;
   }
 
-  // If an OSC 8 sequence is active terminate it before moving the cursor
-  if (tui->url >= 0) {
-    out(tui, S_LEN("\x1b]8;;\x1b\\"));
-    tui->url = -1;
-    tui->print_attr_id = -1;
-  }
+  // Terminate an active OSC 8 sequence before moving the cursor.
+  close_osc8(tui);
 
   if (0 == row && 0 == col) {
     terminfo_out(tui, kTerm_cursor_home);
