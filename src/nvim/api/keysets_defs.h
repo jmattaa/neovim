@@ -261,6 +261,11 @@ typedef struct {
 } Dict(get_ns);
 
 typedef struct {
+  Integer n;
+  Integer d;
+} Dict(kitty_frac);
+
+typedef struct {
   OptionalKeys is_set__highlight_;
   Boolean altfont;
   Boolean blink;
@@ -298,7 +303,7 @@ typedef struct {
   Boolean update;
   String url;
   String font;
-  Float fontsize;
+  Union(Integer, Dict(kitty_frac)) fontsize;
 } Dict(highlight);
 
 typedef struct {

@@ -2,7 +2,6 @@
 
 #include <assert.h>
 #include <inttypes.h>
-#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -856,7 +855,8 @@ static bool attrs_differ(TUIData *tui, int id1, int id2, bool rgb)
   if (a1.url != a2.url) {
     return true;
   }
-  if (a1.font != a2.font || a1.fontsize != a2.fontsize) {
+  if (a1.font != a2.font
+      || memcmp(&a1.fontsize, &a2.fontsize, sizeof(a1.fontsize)) != 0) {
     return true;
   }
 
@@ -1073,34 +1073,6 @@ static void update_attrs(TUIData *tui, int attr_id)
                         && !has_any_underline && !strikethrough && (tui->bce || bg == -1);
 }
 
-/// Convert highlight `fontsize` (scale relative to base font) to OSC 66
-/// parameters with natural width (w=0). Returns false for unset/normal sizes.
-static bool kitty_sizing(double fontsize, KittySizing *ks)
-{
-  if (!isfinite(fontsize) || fontsize <= 0.0 || fabs(fontsize - 1.0) < 1e-4) {
-    return false;
-  }
-
-  const int s = MIN(MAX((int)ceil(fontsize - 1e-9), 1), 7);
-  const double frac = MIN(fontsize / s, 1.0);
-  int n = 0, d = 0;
-  if (frac < 1.0 - 1e-4) {
-    // Best rational approximation n/d < 1 with d <= 15.
-    double best_err = 1.0;
-    for (int den = 2; den <= 15; den++) {
-      int num = MIN(MAX((int)(frac * den + 0.5), 1), den - 1);
-      double err = fabs((double)num / den - frac);
-      if (err < best_err) {
-        best_err = err;
-        n = num;
-        d = den;
-      }
-    }
-  }
-  *ks = (KittySizing){ .s = s, .n = n, .d = d };
-  return true;
-}
-
 static void final_column_wrap(TUIData *tui)
 {
   UGrid *grid = &tui->grid;
@@ -1116,6 +1088,10 @@ static void final_column_wrap(TUIData *tui)
 static void print_kitty_sized_cell(TUIData *tui, const char *text, KittySizing ks)
 {
   size_t len = strlen(text);
+  if (ks.s <= 0 || (ks.s == 1 && ks.d == 0)) {
+    out(tui, text, len);
+    return;
+  }
   // Escape-code-safe UTF-8: OSC payloads must not contain C0/DEL/C1 controls.
   for (size_t i = 0; i < len; i++) {
     uint8_t c = (uint8_t)text[i];
@@ -1130,8 +1106,8 @@ static void print_kitty_sized_cell(TUIData *tui, const char *text, KittySizing k
   // inject cursor hide/show sequences into the payload.
   const size_t limit = 64 + len;
   if (ks.d != 0) {
-    out_printf(tui, limit, "\x1b]66;s=%d:n=%d:d=%d:v=2:h=2;%s\a",
-               ks.s, ks.n, ks.d, text);
+    out_printf(tui, limit, "\x1b]66;n=%d:d=%d:v=2:h=2;%s\a",
+               ks.n, ks.d, text);
   } else {
     out_printf(tui, limit, "\x1b]66;s=%d;%s\a", ks.s, text);
   }
@@ -1148,9 +1124,11 @@ static void print_cell(TUIData *tui, char *buf, sattr_T attr)
     final_column_wrap(tui);
   }
   update_attrs(tui, attr);
-  KittySizing ks;
-  if (tui->kitty_text_sizing
-      && kitty_sizing(get_attrs(tui, attr).fontsize, &ks)) {
+  HlFontSize fontsize = get_attrs(tui, attr).fontsize;
+  if (tui->kitty_text_sizing && fontsize.s != -1) {
+    KittySizing ks = fontsize.frac.d != 0
+      ? (KittySizing){ .s = 1, .n = fontsize.frac.n, .d = fontsize.frac.d }
+      : (KittySizing){ .s = fontsize.s };
     print_kitty_sized_cell(tui, buf, ks);
   } else {
     out(tui, buf, strlen(buf));

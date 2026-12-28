@@ -37,6 +37,17 @@ typedef enum {
   HL_GLOBAL        = 0x4000,
 } HlAttrFlags;
 
+/// Kitty text sizing: either an integer scale `s` (1..7, -1 = unset) or a
+/// fractional scale `n/d` (n < d <= 15). `.frac.d == 0` selects the integer
+/// form; `.s == -1` with `.frac.d == 0` means unset.
+typedef union {
+  int32_t s;
+  struct {
+    int32_t n;
+    int32_t d;
+  } frac;
+} HlFontSize;
+
 /// Stores a complete highlighting entry, including colors and attributes
 /// for both TUI and GUI.
 typedef struct {
@@ -46,7 +57,7 @@ typedef struct {
   int32_t hl_blend;
   int32_t url;
   int32_t font;
-  double fontsize;
+  HlFontSize fontsize;
 } HlAttrs;
 
 #define HLATTRS_INIT (HlAttrs) { \
@@ -60,7 +71,7 @@ typedef struct {
   .hl_blend = -1, \
   .url = -1, \
   .font = -1, \
-  .fontsize = -1, \
+  .fontsize = { .s = -1 }, \
 }
 
 /// Values for index in highlight_attr[].

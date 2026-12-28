@@ -3,7 +3,6 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <lauxlib.h>
-#include <math.h>
 #include <string.h>
 
 #include "nvim/api/keysets_defs.h"
@@ -150,7 +149,7 @@ int hl_get_syn_attr(int ns_id, int idx, HlAttrs at_en)
   if (at_en.cterm_fg_color != 0 || at_en.cterm_bg_color != 0
       || at_en.rgb_fg_color != -1 || at_en.rgb_bg_color != -1
       || at_en.rgb_sp_color != -1 || at_en.cterm_ae_attr != 0
-      || at_en.rgb_ae_attr != 0 || at_en.font >= 0 || at_en.fontsize != -1 || ns_id != 0) {
+      || at_en.rgb_ae_attr != 0 || at_en.font >= 0 || at_en.fontsize.s != -1 || ns_id != 0) {
     return get_attr_entry((HlEntry){ .attr = at_en, .kind = kHlSyntax,
                                      .id1 = idx, .id2 = ns_id });
   }
@@ -701,7 +700,7 @@ int hl_combine_attr(int char_attr, int prim_attr)
     new_en.font = prim_aep.font;
   }
 
-  if (prim_aep.fontsize != -1) {
+  if (prim_aep.fontsize.s != -1) {
     new_en.fontsize = prim_aep.fontsize;
   }
 
@@ -948,7 +947,7 @@ Dict hl_get_attr_by_id(Integer attr_id, Boolean rgb, Arena *arena, Error *err)
     return dic;
   }
   Dict retval = arena_dict(arena, HLATTRS_DICT_SIZE);
-  hlattrs2dict(&retval, NULL, syn_attr2entry((int)attr_id), rgb, false);
+  hlattrs2dict(&retval, NULL, syn_attr2entry((int)attr_id), rgb, false, arena);
   return retval;
 }
 
@@ -959,7 +958,9 @@ Dict hl_get_attr_by_id(Integer attr_id, Boolean rgb, Arena *arena, Error *err)
 /// @param use_rgb use 'gui*' settings if true, else resorts to 'cterm*'
 /// @param short_keys change (foreground, background, special) to (fg, bg, sp) for 'gui*' settings
 ///                          (foreground, background) to (ctermfg, ctermbg) for 'cterm*' settings
-void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short_keys)
+/// @param arena arena for nested objects (required for fractional fontsize)
+void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short_keys,
+                  Arena *arena)
 {
   hl_attrs = hl_attrs ? hl_attrs : hl;
   assert(hl->capacity >= HLATTRS_DICT_SIZE);  // at most 25 items
@@ -1071,8 +1072,16 @@ void hlattrs2dict(Dict *hl, Dict *hl_attrs, HlAttrs ae, bool use_rgb, bool short
     PUT_C(*hl, "blend", INTEGER_OBJ(ae.hl_blend));
   }
 
-  if (ae.fontsize != -1) {
-    PUT_C(*hl, "fontsize", FLOAT_OBJ(ae.fontsize));
+  if (ae.fontsize.s != -1) {
+    if (ae.fontsize.frac.d != 0) {
+      assert(arena != NULL);
+      Dict frac = arena_dict(arena, 2);
+      PUT_C(frac, "n", INTEGER_OBJ(ae.fontsize.frac.n));
+      PUT_C(frac, "d", INTEGER_OBJ(ae.fontsize.frac.d));
+      PUT_C(*hl, "fontsize", DICT_OBJ(frac));
+    } else {
+      PUT_C(*hl, "fontsize", INTEGER_OBJ(ae.fontsize.s));
+    }
   }
 }
 
@@ -1089,7 +1098,7 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
   int32_t mask = base ? base->rgb_ae_attr : 0;
   int32_t cterm_mask = base ? base->cterm_ae_attr : 0;
   int32_t font = base ? base->font : -1;
-  double fontsize = base ? base->fontsize : -1;
+  HlFontSize fontsize = base ? base->fontsize : (HlFontSize){ .s = -1 };
   bool cterm_mask_provided = false;
 
 #define CHECK_FLAG_WITH_KEY(d, m, name, extra, flag) \
@@ -1255,9 +1264,27 @@ HlAttrs dict2hlattrs(Dict(highlight) *dict, bool use_rgb, int *link_id, HlAttrs 
     font = (str.size > 0 && STRICMP(str.data, "NONE") != 0) ? hl_add_font_idx(str.data) : -1;
   }
   hlattrs.font = font;
-  if (HAS_KEY_X(dict, fontsize) && isfinite(dict->fontsize)
-      && dict->fontsize > 0.0 && dict->fontsize <= 7.0) {
-    fontsize = dict->fontsize;
+  if (HAS_KEY_X(dict, fontsize)) {
+    Object fs = dict->fontsize;
+    if (fs.type == kObjectTypeInteger
+        && fs.data.integer >= 1 && fs.data.integer <= 7) {
+      fontsize = (HlFontSize){ .s = (int32_t)fs.data.integer };
+    } else if (fs.type == kObjectTypeDict) {
+      int32_t n = -1, d = -1;
+      for (size_t i = 0; i < kv_size(fs.data.dict); i++) {
+        KeyValuePair kv = kv_A(fs.data.dict, i);
+        if (kv.key.size == 1 && kv.value.type == kObjectTypeInteger) {
+          if (kv.key.data[0] == 'n') {
+            n = (int32_t)kv.value.data.integer;
+          } else if (kv.key.data[0] == 'd') {
+            d = (int32_t)kv.value.data.integer;
+          }
+        }
+      }
+      if (n >= 0 && d > n && d <= 15) {
+        fontsize = (HlFontSize){ .frac = { .n = n, .d = d } };
+      }
+    }
   }
   hlattrs.fontsize = fontsize;
 
